@@ -1,5 +1,13 @@
 import { createPublicKey } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -10,6 +18,9 @@ import { isInsideRoot, writeFileAtomic } from "../../host/support/fs-safe.ts";
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/u;
 const TRUSTED_KEYS_FILENAME = "trusted-keys.json";
 const DEFAULT_KEY_ID = "local-ed25519";
+const MAX_TRUSTED_KEYS_BYTES = 1024 * 1024;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
 
 const TrustedKeysFileSchema = z.strictObject({
   keys: z.record(z.string().regex(KEY_ID_PATTERN), z.string().trim().min(1)),
@@ -64,7 +75,9 @@ export function resolveBelayKeysDir(overrideDir?: string, repoPath?: string): st
   if (
     repoPath !== undefined &&
     repoPath.trim().length > 0 &&
-    isInsideRoot(path.resolve(repoPath), resolved)
+    isInsideRoot(path.resolve(repoPath), resolved, {
+      nocase: process.platform === "darwin" || process.platform === "win32",
+    })
   ) {
     throw new Error(
       `UNTRUSTED_KEYS_DIR: keyring directory '${resolved}' must be outside target repository`,
@@ -79,9 +92,9 @@ function trustedKeysFilePath(keysDir?: string, repoPath?: string): string {
 
 export function loadTrustedKeys(keysDir?: string, repoPath?: string): Record<string, string> {
   const filePath = trustedKeysFilePath(keysDir, repoPath);
-  let stat: ReturnType<typeof lstatSync>;
+  let fd: number;
   try {
-    stat = lstatSync(filePath);
+    fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch (err) {
     const code =
       typeof err === "object" && err !== null && "code" in err
@@ -90,16 +103,43 @@ export function loadTrustedKeys(keysDir?: string, repoPath?: string): Record<str
     if (code === "ENOENT") {
       return {};
     }
+    if (code === "ELOOP") {
+      throw new Error(
+        `UNTRUSTED_KEYS_DIR: trusted-keys.json must be a regular non-symlink file (${filePath})`,
+      );
+    }
     throw err;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(
-      `UNTRUSTED_KEYS_DIR: trusted-keys.json must be a regular non-symlink file (${filePath})`,
-    );
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `UNTRUSTED_KEYS_DIR: trusted-keys.json must be a regular non-symlink file (${filePath})`,
+      );
+    }
+    if (process.platform !== "win32") {
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+        throw new Error(
+          `UNTRUSTED_KEYS_DIR: trusted-keys.json is not owned by current uid (${filePath})`,
+        );
+      }
+      if ((stat.mode & 0o022) !== 0) {
+        throw new Error(
+          `UNTRUSTED_KEYS_DIR: trusted-keys.json must not be group/world writable (${filePath})`,
+        );
+      }
+    }
+    if (stat.size > MAX_TRUSTED_KEYS_BYTES) {
+      throw new Error(
+        `UNTRUSTED_KEYS_DIR: trusted-keys.json exceeds ${MAX_TRUSTED_KEYS_BYTES} bytes (${filePath})`,
+      );
+    }
+    const raw = readFileSync(fd, "utf8");
+    const parsed = TrustedKeysFileSchema.parse(JSON.parse(raw));
+    return { ...parsed.keys };
+  } finally {
+    closeSync(fd);
   }
-  const raw = readFileSync(filePath, "utf8");
-  const parsed = TrustedKeysFileSchema.parse(JSON.parse(raw));
-  return { ...parsed.keys };
 }
 
 export function listTrustedKeys(keysDir?: string): readonly TrustedKeyEntry[] {

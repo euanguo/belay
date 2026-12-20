@@ -4,6 +4,18 @@ import { createReviewStore } from "./ledger/store-review.ts";
 import { createWorkspaceStore } from "./ledger/store-workspace.ts";
 import type { BelayStores } from "./services/context.ts";
 
+export {
+  type AciFormat,
+  type AciScalar,
+  DEFAULT_CONCISE_LIMIT,
+  DEFAULT_DETAILED_SPILL_LIMIT,
+  type FormatAciOutputInput,
+  formatAciError,
+  formatAciOutput,
+  formatKv,
+  formatToonTable,
+  redactSecrets,
+} from "./format/aci.ts";
 export { applyBelaySchema, BELAY_SCHEMA_V1_STATEMENTS } from "./ledger/schema.ts";
 export {
   type BelayLedger,
@@ -44,6 +56,7 @@ export {
 } from "./services/gate-service.ts";
 export {
   createReviewService,
+  DEFAULT_RUBRIC_VERSION,
   type ReviewCancelInput,
   type ReviewDisputeInput,
   type ReviewFindingsInput,

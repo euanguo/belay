@@ -22,8 +22,15 @@ function getErrnoCode(err: unknown): string | undefined {
   return undefined;
 }
 
+/** Resolves canonical path casing on case-insensitive filesystems (APFS/NTFS). */
+export function resolveNativeRealPath(targetPath: string): string {
+  return typeof realpathSync.native === "function"
+    ? realpathSync.native(targetPath)
+    : realpathSync(targetPath);
+}
+
 /**
- * Resolves `targetPath` via `realpathSync`, walking upward when trailing leaf
+ * Resolves `targetPath` via `realpathSync.native` (when available), walking upward when trailing leaf
  * segments do not yet exist and safely resolving dangling symlinks.
  */
 function resolveRealAllowingMissingLeaf(targetPath: string, depth = 0): string {
@@ -38,7 +45,7 @@ function resolveRealAllowingMissingLeaf(targetPath: string, depth = 0): string {
       const stat = lstatSync(current);
       if (stat.isSymbolicLink()) {
         try {
-          const resolved = realpathSync(current);
+          const resolved = resolveNativeRealPath(current);
           return missingParts.length > 0 ? path.join(resolved, ...missingParts) : resolved;
         } catch (err) {
           if (getErrnoCode(err) !== "ENOENT") {
@@ -50,7 +57,7 @@ function resolveRealAllowingMissingLeaf(targetPath: string, depth = 0): string {
           return missingParts.length > 0 ? path.join(resolved, ...missingParts) : resolved;
         }
       }
-      const resolved = realpathSync(current);
+      const resolved = resolveNativeRealPath(current);
       return missingParts.length > 0 ? path.join(resolved, ...missingParts) : resolved;
     } catch (err) {
       if (getErrnoCode(err) !== "ENOENT") {
@@ -66,16 +73,28 @@ function resolveRealAllowingMissingLeaf(targetPath: string, depth = 0): string {
   }
 }
 
+export interface IsInsideRootOptions {
+  readonly nocase?: boolean;
+}
+
 /**
  * Returns true iff `candidate` resolves inside (or equal to) `root` after
- * realpath resolution. Handles missing leaf targets and fails closed on errors
- * or dangling symlink escapes.
+ * realpath resolution. Handles missing leaf targets, case-insensitive roots
+ * on macOS/Windows, and fails closed on errors or dangling symlink escapes.
  */
-export function isInsideRoot(root: string, candidate: string): boolean {
+export function isInsideRoot(
+  root: string,
+  candidate: string,
+  options?: IsInsideRootOptions,
+): boolean {
   try {
     const realRoot = resolveRealAllowingMissingLeaf(root);
     const realCandidate = resolveRealAllowingMissingLeaf(candidate);
-    const rel = path.relative(realRoot, realCandidate);
+    const nocase =
+      options?.nocase ?? (process.platform === "darwin" || process.platform === "win32");
+    const cmpRoot = nocase ? realRoot.toLowerCase() : realRoot;
+    const cmpCandidate = nocase ? realCandidate.toLowerCase() : realCandidate;
+    const rel = path.relative(cmpRoot, cmpCandidate);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   } catch {
     return false;

@@ -30,7 +30,7 @@ import {
 
 export type { ReviewSeatView } from "./review-settle-service.ts";
 
-const DEFAULT_RUBRIC_VERSION = "v1-5class";
+export const DEFAULT_RUBRIC_VERSION = "v1-5class";
 const DEFAULT_MAX_DISPUTES_PER_SESSION = 3;
 
 export interface ReviewSeatSpec {
@@ -49,6 +49,7 @@ export interface ReviewStartInput {
   readonly repoPath: string;
   readonly hostId?: string;
   readonly seats: readonly ReviewSeatSpec[];
+  readonly rubric?: string;
   readonly isolationMode?: ReviewIsolationMode;
   readonly softTimeoutMin?: number;
   readonly hardTimeoutMin?: number;
@@ -103,6 +104,12 @@ export function createReviewService(deps: ReviewServiceDeps) {
   const maxDisputes = deps.maxDisputesPerSession ?? DEFAULT_MAX_DISPUTES_PER_SESSION;
 
   async function start(input: ReviewStartInput): Promise<ReviewStartResult> {
+    if (input.rubric !== undefined && input.rubric !== DEFAULT_RUBRIC_VERSION) {
+      throw new BelayServiceError(
+        "UNSUPPORTED_RUBRIC",
+        `Unsupported review rubric "${input.rubric}". Supported: ${DEFAULT_RUBRIC_VERSION}.`,
+      );
+    }
     if (deps.verifier === undefined) {
       throw new BelayServiceError(
         "NO_SEAT_PROVIDER",

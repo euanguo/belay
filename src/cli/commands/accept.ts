@@ -1,28 +1,9 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import type { Command } from "commander";
-import { execa } from "execa";
-import { isBelayConfigDirty, loadBelayConfig } from "../../adapters/local/host.ts";
-import { loadTrustedKeys } from "../../adapters/local/keys.ts";
-import { createLocalClock } from "../../adapters/local/runtime.ts";
-import { ExternalEvidenceReceiptSchema } from "../../domain/index.ts";
 import {
-  captureArtifactFingerprint,
-  hashArtifactFingerprint,
-  hashCanonicalJson,
-  hashFileSha256,
-  isInsideRoot,
-  readHeadSha,
-  verifyReceiptSignature,
-} from "../../host/index.ts";
-import { assessExternalReceipt } from "../../kernel/index.ts";
+  runRegisteredProducerAccept,
+  verifySignedReceiptAccept,
+} from "../../adapters/local/accept.ts";
 import { CliError, openLedgerLazy, resolveRepoContext } from "../shared.ts";
-import {
-  type AcceptReport,
-  assertNotTrackedAndCheckIgnored,
-  assertRegularNonSymlinkFile,
-  parseAcceptReport,
-} from "./accept-helpers.ts";
 
 export function registerAcceptCommands(program: Command): void {
   const accept = program
@@ -52,211 +33,51 @@ export function registerAcceptCommands(program: Command): void {
           if (!session) {
             throw new CliError("NO_SESSION", "run `belay init` first.");
           }
-          const scenario = opened.ledger
-            .listScenarios(session.sessionId)
-            .find((item) => item.scenarioId === opts.scenario);
-          if (!scenario) {
-            throw new CliError(
-              "SCENARIO_NOT_FOUND",
-              `Scenario '${opts.scenario}' not found in session ${session.sessionId}`,
-            );
-          }
-
-          const markVerdict = (verdict: "FAIL" | "BLOCKED"): void => {
-            opened.ledger.updateScenarioVerdict({
-              sessionId: session.sessionId,
-              scenarioId: scenario.scenarioId,
-              verdict,
-              nowMs: createLocalClock().nowMs(),
-            });
-          };
-
-          const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
-          if (
-            ctx.isGitRepo &&
-            (await isBelayConfigDirty(ctx.repoPath, session.baseSha ?? headSha))
-          ) {
-            markVerdict("BLOCKED");
-            throw new CliError(
-              "PROTECTED_CONFIG_DIRTY",
-              ".belay/config.json is untracked, ignored, symlinked, or modified since baseSha",
-            );
-          }
-
-          const config = loadBelayConfig(ctx.repoPath);
-          const producer = Object.hasOwn(config.producers, opts.producer)
-            ? config.producers[opts.producer]
-            : undefined;
-          const cmdBin = producer?.command[0];
-          if (!producer || !cmdBin) {
-            throw new CliError(
-              "PRODUCER_NOT_REGISTERED",
-              `Producer '${opts.producer}' is not registered in .belay/config.json`,
-            );
-          }
-          const producerCwd = producer.cwd
-            ? path.resolve(ctx.repoPath, producer.cwd)
-            : ctx.repoPath;
-          if (!isInsideRoot(ctx.repoPath, producerCwd)) {
-            throw new CliError("INVALID_PRODUCER_CWD", "Producer cwd escapes repository root");
-          }
-
-          if (opts.artifact !== undefined && producer.artifactPath !== undefined) {
-            throw new CliError(
-              "ARTIFACT_OVERRIDE_FORBIDDEN",
-              "Cannot override producer-configured artifactPath via --artifact",
-            );
-          }
-
-          const rawArtifact = producer.artifactPath ?? opts.artifact;
-          const rawReport = producer.reportPath;
-          const excludeIgnoredPaths: string[] = [];
-          let absArtifact: string | undefined;
-          if (rawArtifact !== undefined) {
-            const checked = await assertNotTrackedAndCheckIgnored(
-              ctx.repoPath,
-              rawArtifact,
-              producer.artifactPath !== undefined ? "producer.artifactPath" : "--artifact",
-            );
-            absArtifact = checked.absPath;
-            if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
-          }
-          let absReport: string | undefined;
-          if (rawReport !== undefined) {
-            const checked = await assertNotTrackedAndCheckIgnored(
-              ctx.repoPath,
-              rawReport,
-              "producer.reportPath",
-            );
-            absReport = checked.absPath;
-            if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
-          }
-
-          const preFp = await captureArtifactFingerprint(ctx.repoPath, { excludeIgnoredPaths });
-          if (preFp.headSha === null) {
-            throw new CliError(
-              "UNBORN_HEAD",
-              "Cannot record acceptance receipt on an unborn repository",
-            );
-          }
-
-          const started = Date.now();
-          const execResult = await execa(cmdBin, producer.command.slice(1), {
-            cwd: producerCwd,
-            shell: false,
-            reject: false,
-            timeout: (producer.timeoutSec ?? 120) * 1000,
-          });
-          const durationMs = Math.max(0, Date.now() - started);
-          if (execResult.timedOut) {
-            markVerdict("BLOCKED");
-            throw new CliError("PRODUCER_TIMEOUT", `Producer '${opts.producer}' timed out`);
-          }
-
-          const postFp = await captureArtifactFingerprint(ctx.repoPath, { excludeIgnoredPaths });
-          const preDigest = hashArtifactFingerprint(preFp);
-          const postDigest = hashArtifactFingerprint(postFp);
-          if (preDigest !== postDigest) {
-            markVerdict("BLOCKED");
-            throw new CliError(
-              "TREE_DRIFTED_DURING_RUN",
-              "Repository files mutated while producer was executing",
-            );
-          }
-
-          const exitCode = execResult.exitCode ?? 1;
-          const stdout = typeof execResult.stdout === "string" ? execResult.stdout : "";
-          let report: AcceptReport;
-          try {
-            report = parseAcceptReport(absReport, stdout);
-          } catch (err) {
-            if (exitCode !== 0) {
-              markVerdict("FAIL");
-              const reasons = ["PRODUCER_EXIT_NONZERO", "MALFORMED_ACCEPT_OUTPUT"];
-              if (opts.json) {
-                console.log(
-                  JSON.stringify({ assessment: { verdict: "FAIL", reasons }, exitCode }, null, 2),
-                );
-              } else {
-                console.log(
-                  `accept: scenario=${scenario.scenarioId} verdict=FAIL reasons=${reasons.join(",")}`,
-                );
-              }
-              process.exitCode = 1;
-              return;
-            }
-            markVerdict("BLOCKED");
-            throw err;
-          }
-
-          let artifactDigest: string;
-          if (absArtifact !== undefined) {
-            try {
-              assertRegularNonSymlinkFile(absArtifact, "ARTIFACT_MISSING", "Artifact file");
-            } catch (err) {
-              markVerdict("BLOCKED");
-              throw err;
-            }
-            artifactDigest = hashFileSha256(absArtifact);
-          } else {
-            artifactDigest = hashCanonicalJson(report);
-          }
-
-          const checks =
-            exitCode === 0 ? report.checks : { ...report.checks, producer_exit_zero: false };
-          const receipt = ExternalEvidenceReceiptSchema.parse({
-            scenarioId: scenario.scenarioId,
-            producer: opts.producer,
-            candidateSha: preFp.headSha,
-            treeFingerprintDigest: preDigest,
-            artifactDigest,
-            controlPassed: report.controlPassed,
-            checks,
-            durationMs,
-            ...(absReport !== undefined ? { logPath: absReport } : {}),
-          });
-          const assessment = assessExternalReceipt(receipt, {
-            scenarioId: scenario.scenarioId,
-            expectedProducer: scenario.expectedProducer,
-            candidateSha: preFp.headSha,
-            treeFingerprintDigest: preDigest,
-            artifactDigest,
-            requiredChecks: scenario.requiredChecks,
-            trustVerified: true,
-          });
-          const finalVerdict =
-            exitCode !== 0 && assessment.verdict !== "PASS" ? "FAIL" : assessment.verdict;
-          const finalAssessment =
-            finalVerdict === assessment.verdict
-              ? assessment
-              : {
-                  verdict: finalVerdict,
-                  reasons: ["PRODUCER_EXIT_NONZERO", ...assessment.reasons],
-                };
-          const receiptDigest = hashCanonicalJson(receipt);
-          opened.ledger.recordReceiptAndVerdict({
+          const res = await runRegisteredProducerAccept({
+            ledger: opened.ledger,
             sessionId: session.sessionId,
-            scenarioId: scenario.scenarioId,
-            receiptDigest,
-            receipt,
-            verdict: finalVerdict,
-            nowMs: createLocalClock().nowMs(),
+            sessionBaseSha: session.baseSha,
+            repoPath: ctx.repoPath,
+            isGitRepo: ctx.isGitRepo,
+            scenarioId: opts.scenario,
+            producerId: opts.producer,
+            ...(opts.artifact !== undefined ? { artifactPath: opts.artifact } : {}),
           });
-
+          if (res.malformedOutput) {
+            if (opts.json) {
+              console.log(
+                JSON.stringify({ assessment: res.assessment, exitCode: res.exitCode }, null, 2),
+              );
+            } else {
+              console.log(
+                `accept: scenario=${opts.scenario} verdict=FAIL reasons=${res.assessment.reasons.join(",")}`,
+              );
+            }
+            process.exitCode = 1;
+            return;
+          }
           if (opts.json) {
             console.log(
-              JSON.stringify({ receiptDigest, assessment: finalAssessment, receipt }, null, 2),
+              JSON.stringify(
+                {
+                  receiptDigest: res.receiptDigest,
+                  assessment: res.assessment,
+                  receipt: res.receipt,
+                },
+                null,
+                2,
+              ),
             );
           } else {
             console.log(
-              `accept: scenario=${scenario.scenarioId} verdict=${finalVerdict} receipt=${receiptDigest}${
-                finalAssessment.reasons.length > 0
-                  ? ` reasons=${finalAssessment.reasons.join(",")}`
+              `accept: scenario=${opts.scenario} verdict=${res.assessment.verdict} receipt=${res.receiptDigest}${
+                res.assessment.reasons.length > 0
+                  ? ` reasons=${res.assessment.reasons.join(",")}`
                   : ""
               }`,
             );
           }
-          if (finalVerdict !== "PASS") {
+          if (res.assessment.verdict !== "PASS") {
             process.exitCode = 1;
           }
         } finally {
@@ -284,79 +105,44 @@ export function registerAcceptCommands(program: Command): void {
         json?: boolean;
       }) => {
         const ctx = await resolveRepoContext(opts.repo);
-        const receiptPath = path.resolve(opts.receipt);
-        assertRegularNonSymlinkFile(receiptPath, "RECEIPT_NOT_FOUND", "Receipt file");
-        const receipt = ExternalEvidenceReceiptSchema.parse(
-          JSON.parse(readFileSync(receiptPath, "utf8")),
-        );
-        const trustedKeys = loadTrustedKeys(opts.keysDir, ctx.repoPath);
-        const sigCheck = verifyReceiptSignature(receipt, trustedKeys);
-        const fp = await captureArtifactFingerprint(ctx.repoPath);
-        const headSha = await readHeadSha(ctx.repoPath);
-        const fpDigest = hashArtifactFingerprint(fp);
-        let expectedArtifactDigest = receipt.artifactDigest;
-        if (opts.artifact !== undefined) {
-          const absArtifact = path.resolve(opts.artifact);
-          assertRegularNonSymlinkFile(absArtifact, "ARTIFACT_MISSING", "Artifact file");
-          expectedArtifactDigest = hashFileSha256(absArtifact);
-        }
-
         const opened = await openLedgerLazy(ctx.dbPath);
         try {
           const session = opened.ledger.getLatestSession(ctx.canonicalRepoRoot);
           if (!session) {
             throw new CliError("NO_SESSION", "run `belay init` first.");
           }
-          const scenario = opened.ledger
-            .listScenarios(session.sessionId)
-            .find((item) => item.scenarioId === opts.scenario);
-          if (!scenario) {
-            throw new CliError(
-              "SCENARIO_NOT_FOUND",
-              `Scenario '${opts.scenario}' not found in session ${session.sessionId}`,
-            );
-          }
-
-          const assessment = assessExternalReceipt(receipt, {
-            scenarioId: scenario.scenarioId,
-            expectedProducer: scenario.expectedProducer,
-            candidateSha: headSha ?? "0".repeat(40),
-            treeFingerprintDigest: fpDigest,
-            artifactDigest: expectedArtifactDigest,
-            requiredChecks: scenario.requiredChecks,
-            trustVerified: sigCheck.valid && headSha !== null,
+          const res = await verifySignedReceiptAccept({
+            ledger: opened.ledger,
+            sessionId: session.sessionId,
+            repoPath: ctx.repoPath,
+            scenarioId: opts.scenario,
+            receiptPath: opts.receipt,
+            ...(opts.artifact !== undefined ? { artifactPath: opts.artifact } : {}),
+            ...(opts.keysDir !== undefined ? { keysDir: opts.keysDir } : {}),
           });
-          const receiptDigest = hashCanonicalJson(receipt);
-          const rejectWithoutPersist =
-            assessment.reasons.includes("UNTRUSTED_RECEIPT_SOURCE") ||
-            assessment.reasons.includes("SCENARIO_ID_MISMATCH");
-          if (!rejectWithoutPersist) {
-            opened.ledger.recordReceiptAndVerdict({
-              sessionId: session.sessionId,
-              scenarioId: scenario.scenarioId,
-              receiptDigest,
-              receipt,
-              verdict: assessment.verdict,
-              nowMs: createLocalClock().nowMs(),
-            });
-          }
-
           if (opts.json) {
             console.log(
               JSON.stringify(
-                { receiptDigest, signatureValid: sigCheck.valid, assessment, receipt },
+                {
+                  receiptDigest: res.receiptDigest,
+                  signatureValid: res.signatureValid,
+                  assessment: res.assessment,
+                  receipt: res.receipt,
+                },
                 null,
                 2,
               ),
             );
           } else {
             console.log(
-              `verify: scenario=${scenario.scenarioId} verdict=${assessment.verdict} sig=${sigCheck.valid} receipt=${receiptDigest}${
-                assessment.reasons.length > 0 ? ` reasons=${assessment.reasons.join(",")}` : ""
+              `verify: scenario=${opts.scenario} verdict=${res.assessment.verdict} sig=${res.signatureValid} receipt=${res.receiptDigest}${
+                res.assessment.reasons.length > 0
+                  ? ` reasons=${res.assessment.reasons.join(",")}`
+                  : ""
               }`,
             );
           }
-          if (assessment.verdict !== "PASS") {
+          if (res.assessment.verdict !== "PASS") {
             process.exitCode = 1;
           }
         } finally {

@@ -41,16 +41,7 @@ export type AllowedGitSubcommand = (typeof ALLOWED_GIT_SUBCOMMANDS)[number];
 
 const ALLOWED_SUBCOMMAND_SET = new Set<string>(ALLOWED_GIT_SUBCOMMANDS);
 
-const ENV_ALLOWLIST = [
-  "PATH",
-  "HOME",
-  "TMPDIR",
-  "LANG",
-  "LC_ALL",
-  "SystemRoot",
-  "USER",
-  "LOGNAME",
-] as const;
+const ENV_ALLOWLIST = ["PATH", "HOME", "TMPDIR", "LANG", "SystemRoot", "USER", "LOGNAME"] as const;
 
 const FORBIDDEN_OPTION_EXACT = new Set([
   "-c",
@@ -201,6 +192,8 @@ function buildScrubbedEnv(invocation: GitInvocation): Record<string, string> {
       env[key] = value;
     }
   }
+  env.LC_MESSAGES = "C";
+  env.LANGUAGE = "C";
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_CONFIG_NOSYSTEM = "1";
   if (invocation.gitIndexFile !== undefined) {

@@ -89,8 +89,7 @@ function validateCommands(commands: readonly HostJobCommand[]): HostJobCommand[]
 
 function sleepAsync(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -170,6 +169,7 @@ export class HostJobManager {
       BELAY_HOST: "1",
     };
     delete runnerEnv.BELAY_SEAT_TOKEN;
+    delete runnerEnv.BELAY_SEAT_TOKEN_FILE;
     const child = spawn(process.execPath, [runnerPath, paths.metaPath], {
       cwd: input.repoPath,
       detached: true,

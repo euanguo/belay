@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { ZodError } from "zod";
-import type { BelayLedger } from "../core/index.ts";
+import type { BelayLedger, BelayStores } from "../core/index.ts";
 import { BELAY_BRANDING } from "../domain/index.ts";
 import { AstEngineError } from "../host/ast/engine.ts";
 import { GitError, readCurrentBranch, resolveMainRepositoryRoot } from "../host/index.ts";
@@ -28,6 +28,11 @@ export interface RepoContext {
 
 export interface OpenedLedger {
   readonly ledger: BelayLedger;
+  close(): void;
+}
+
+export interface OpenedStores {
+  readonly stores: BelayStores;
   close(): void;
 }
 
@@ -93,6 +98,21 @@ export async function openLedgerLazy(dbPath: string): Promise<OpenedLedger> {
   };
 }
 
+/** Lazily opens all split Belay ledger stores (`ledger`, `review`, `workspace`). */
+export async function openStoresLazy(dbPath: string): Promise<OpenedStores> {
+  const [{ openLocalSqlite }, { createBelayStores }] = await Promise.all([
+    import("../adapters/local/sqlite.ts"),
+    import("../core/index.ts"),
+  ]);
+  const handle = openLocalSqlite(dbPath);
+  const stores = createBelayStores(handle.db);
+  stores.init();
+  return {
+    stores,
+    close: () => handle.close(),
+  };
+}
+
 /** Reads `session.baseSha` if the shared ledger DB already exists; avoids loading SQLite otherwise. */
 export async function detectDefaultAuditBase(ctx: RepoContext): Promise<string | undefined> {
   if (!existsSync(ctx.dbPath)) {
@@ -113,6 +133,17 @@ export function formatCliError(error: unknown): {
 } {
   if (error instanceof CliError) {
     return { message: `Error (${error.code}): ${error.message}`, exitCode: error.exitCode };
+  }
+  if (typeof error === "object" && error !== null) {
+    const maybeCode = (error as { code?: unknown }).code;
+    const maybeMsg = (error as { message?: unknown }).message;
+    if (
+      typeof maybeCode === "string" &&
+      /^[A-Z][A-Z0-9_]+$/u.test(maybeCode) &&
+      typeof maybeMsg === "string"
+    ) {
+      return { message: `Error (${maybeCode}): ${maybeMsg}`, exitCode: 1 };
+    }
   }
   if (error instanceof GitError) {
     return { message: `Error (${error.code}): ${error.message}`, exitCode: 1 };

@@ -27,7 +27,7 @@ import {
   resolveMainRepositoryRoot,
   rollbackToSha,
 } from "../../host/index.ts";
-import type { HostPort } from "../../ports/index.ts";
+import type { HostPort, HostRouter } from "../../ports/index.ts";
 
 const CONFIG_REL_PATH = `${BELAY_BRANDING.dataDirName}/config.json`;
 
@@ -227,5 +227,23 @@ export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPor
           : {}),
       }),
     readTreeDiff: (input) => readTreeDiff(input),
+  };
+}
+
+/** Single-host `HostRouter` wrapping a local `HostPort`. */
+export function createLocalHostRouter(host: HostPort, hostId = "local"): HostRouter {
+  return {
+    forHost: (requestedId) => {
+      if (requestedId !== hostId) {
+        throw new Error(`UNKNOWN_HOST: host "${requestedId}" is not available locally`);
+      }
+      return host;
+    },
+    resolveDefaultHostId: async (preferredHostId) => {
+      if (preferredHostId !== undefined && preferredHostId !== null && preferredHostId !== hostId) {
+        throw new Error(`UNKNOWN_HOST: host "${preferredHostId}" is not available locally`);
+      }
+      return hostId;
+    },
   };
 }

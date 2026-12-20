@@ -236,6 +236,7 @@ function spawnCommand(spec, accumulated) {
   return new Promise((resolve) => {
     const env = Object.assign({}, process.env, { CI: "1", BELAY_HOST: "1" });
     delete env.BELAY_SEAT_TOKEN;
+    delete env.BELAY_SEAT_TOKEN_FILE;
     let child;
     if (Array.isArray(spec)) {
       const cmd = String(spec[0] || "");
