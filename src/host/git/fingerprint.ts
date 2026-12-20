@@ -61,27 +61,37 @@ function splitNullPaths(raw: string): string[] {
     .filter((entry) => entry.length > 0);
 }
 
+interface NormalizedExclusion {
+  readonly path: string;
+  readonly isDir: boolean;
+}
+
 function normalizeExclusions(
   realRoot: string,
   excludePaths: readonly string[] | undefined,
-): string[] {
+): NormalizedExclusion[] {
   if (!excludePaths || excludePaths.length === 0) {
     return [];
   }
-  const normalized: string[] = [];
+  const normalized: NormalizedExclusion[] = [];
   for (const raw of excludePaths) {
+    const isDir = raw.replaceAll("\\", "/").trim().endsWith("/");
     const candidate = path.isAbsolute(raw) ? path.relative(realRoot, raw) : raw;
     const rel = normalizeRepoRelPath(candidate);
     if (rel.length > 0 && !rel.startsWith("..")) {
-      normalized.push(rel);
+      normalized.push({ path: rel, isDir });
     }
   }
   return normalized;
 }
 
-function isExcluded(relPath: string, exclusions: readonly string[]): boolean {
+function isExcluded(relPath: string, exclusions: readonly NormalizedExclusion[]): boolean {
   for (const ex of exclusions) {
-    if (relPath === ex || relPath.startsWith(`${ex}/`)) {
+    if (ex.isDir) {
+      if (relPath === ex.path || relPath.startsWith(`${ex.path}/`)) {
+        return true;
+      }
+    } else if (relPath === ex.path) {
       return true;
     }
   }

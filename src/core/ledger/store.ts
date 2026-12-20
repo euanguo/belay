@@ -7,6 +7,7 @@ import type {
 } from "../../domain/index.ts";
 import {
   AcceptanceScenarioSchema,
+  AcceptanceVerdictSchema,
   DebtRecordSchema,
   SessionRecordSchema,
 } from "../../domain/index.ts";
@@ -100,6 +101,34 @@ function mapDebt(row: Row): DebtRecord {
   });
 }
 
+export interface StoredReceiptRecord {
+  readonly receiptDigest: string;
+  readonly sessionId: string;
+  readonly scenarioId: string;
+  readonly producer: string;
+  readonly candidateSha: string;
+  readonly treeFingerprintDigest: string;
+  readonly artifactDigest: string;
+  readonly controlPassed: boolean;
+  readonly verdict: AcceptanceVerdict;
+  readonly createdAt: number;
+}
+
+function mapReceipt(row: Row): StoredReceiptRecord {
+  return {
+    receiptDigest: str(row, "receipt_digest"),
+    sessionId: str(row, "session_id"),
+    scenarioId: str(row, "scenario_id"),
+    producer: str(row, "producer"),
+    candidateSha: str(row, "candidate_sha"),
+    treeFingerprintDigest: str(row, "tree_fingerprint_digest"),
+    artifactDigest: str(row, "artifact_digest"),
+    controlPassed: num(row, "control_passed") === 1,
+    verdict: AcceptanceVerdictSchema.parse(str(row, "verdict")),
+    createdAt: num(row, "created_at"),
+  };
+}
+
 /** Pure driver-agnostic ledger store (`SqlDatabaseLike` only; zero SQLite driver imports). */
 export function createBelayLedger(db: SqlDatabaseLike) {
   function init(): void {
@@ -129,6 +158,11 @@ export function createBelayLedger(db: SqlDatabaseLike) {
       valid.createdAt,
       valid.updatedAt,
     );
+  }
+
+  function getSessionById(sessionId: string): SessionRecord | null {
+    const row = db.prepare(`SELECT * FROM belay_sessions WHERE session_id = ?`).get(sessionId);
+    return row ? mapSession(row as Row) : null;
   }
 
   function getLatestSession(repoPath?: string): SessionRecord | null {
@@ -203,11 +237,13 @@ export function createBelayLedger(db: SqlDatabaseLike) {
 
   function recordReceiptAndVerdict(input: {
     readonly sessionId: string;
+    readonly scenarioId?: string;
     readonly receiptDigest: string;
     readonly receipt: ExternalEvidenceReceipt;
     readonly verdict: AcceptanceVerdict;
     readonly nowMs: number;
   }): void {
+    const targetScenarioId = input.scenarioId ?? input.receipt.scenarioId;
     runTx(db, () => {
       db.prepare(
         `INSERT OR IGNORE INTO belay_evidence_receipts
@@ -230,14 +266,21 @@ export function createBelayLedger(db: SqlDatabaseLike) {
         `UPDATE belay_acceptance_scenarios
          SET verdict = ?, last_receipt_digest = ?, updated_at = ?
          WHERE session_id = ? AND scenario_id = ?`,
-      ).run(
-        input.verdict,
-        input.receiptDigest,
-        input.nowMs,
-        input.sessionId,
-        input.receipt.scenarioId,
-      );
+      ).run(input.verdict, input.receiptDigest, input.nowMs, input.sessionId, targetScenarioId);
     });
+  }
+
+  function updateScenarioVerdict(input: {
+    readonly sessionId: string;
+    readonly scenarioId: string;
+    readonly verdict: AcceptanceVerdict;
+    readonly nowMs: number;
+  }): void {
+    db.prepare(
+      `UPDATE belay_acceptance_scenarios
+       SET verdict = ?, last_receipt_digest = NULL, updated_at = ?
+       WHERE session_id = ? AND scenario_id = ?`,
+    ).run(input.verdict, input.nowMs, input.sessionId, input.scenarioId);
   }
 
   function putDebt(debt: DebtRecord): void {
@@ -287,6 +330,18 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     return (rows as Row[]).map(mapDebt);
   }
 
+  function getReceiptByDigest(receiptDigest: string): StoredReceiptRecord | null {
+    const row = db
+      .prepare(`SELECT * FROM belay_evidence_receipts WHERE receipt_digest = ?`)
+      .get(receiptDigest.toLowerCase());
+    return row ? mapReceipt(row as Row) : null;
+  }
+
+  function getDebtById(debtId: string): DebtRecord | null {
+    const row = db.prepare(`SELECT * FROM belay_debt_ledger WHERE debt_id = ?`).get(debtId);
+    return row ? mapDebt(row as Row) : null;
+  }
+
   function resolveDebt(debtId: string, resolvedBy: string, nowMs: number): boolean {
     const res = db
       .prepare(
@@ -318,11 +373,15 @@ export function createBelayLedger(db: SqlDatabaseLike) {
   return {
     init,
     putSession,
+    getSessionById,
     getLatestSession,
     putScenario,
     listScenarios,
     recordReceiptAndVerdict,
+    updateScenarioVerdict,
+    getReceiptByDigest,
     putDebt,
+    getDebtById,
     listDebts,
     resolveDebt,
     appendEvent,

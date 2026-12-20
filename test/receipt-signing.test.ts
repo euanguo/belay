@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -121,6 +121,27 @@ describe("Ed25519 receipt signing & out-of-repo trust root", () => {
       const privateKeyPem = readFileSync(init.privateKeyPath, "utf8");
       const signed = signReceipt(BASE_RECEIPT, { keyId: "local-1", privateKeyPem });
       assert.deepEqual(verifyReceiptSignature(signed, loaded), { valid: true });
+
+      // P1-4: reject keyring inside repo and symlinked trusted-keys.json
+      const fakeRepo = mkdtempSync(path.join(tmpdir(), "belay-keys-repo-"));
+      try {
+        assert.throws(
+          () => resolveBelayKeysDir(path.join(fakeRepo, ".belay/keys"), fakeRepo),
+          /UNTRUSTED_KEYS_DIR/u,
+        );
+        const symDir = mkdtempSync(path.join(tmpdir(), "belay-keys-sym-"));
+        try {
+          symlinkSync(
+            path.join(keysDir, "trusted-keys.json"),
+            path.join(symDir, "trusted-keys.json"),
+          );
+          assert.throws(() => loadTrustedKeys(symDir, fakeRepo), /UNTRUSTED_KEYS_DIR/u);
+        } finally {
+          rmSync(symDir, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(fakeRepo, { recursive: true, force: true });
+      }
     } finally {
       if (prevEnv === undefined) {
         Reflect.deleteProperty(process.env, "BELAY_KEYS_DIR");
@@ -129,5 +150,31 @@ describe("Ed25519 receipt signing & out-of-repo trust root", () => {
       }
       rmSync(keysDir, { recursive: true, force: true });
     }
+  });
+
+  it("parses before signing (untrimmed input) and rejects non-canonical base64 signatures", () => {
+    const pair = generateEd25519KeyPair();
+    const trusted = { "ci-key-1": pair.publicKeyPem };
+    const signed = signReceipt(
+      { ...BASE_RECEIPT, producer: "  e2e-runner  " },
+      { keyId: "ci-key-1", privateKeyPem: pair.privateKeyPem },
+    );
+    assert.equal(signed.producer, "e2e-runner");
+    assert.deepEqual(verifyReceiptSignature(signed, trusted), { valid: true });
+
+    const origSig = signed.signature?.value ?? "";
+    assert.equal(origSig.endsWith("=="), true);
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const idx = origSig.length - 3;
+    const ch = origSig[idx] ?? "A";
+    const pos = alphabet.indexOf(ch);
+    const nonCanonical = `${origSig.slice(0, idx)}${alphabet[pos ^ 1]}${origSig.slice(idx + 1)}`;
+    assert.deepEqual(
+      verifyReceiptSignature(
+        { ...signed, signature: { keyId: "ci-key-1", value: nonCanonical } },
+        trusted,
+      ),
+      { valid: false, reason: "INVALID_SIGNATURE" },
+    );
   });
 });

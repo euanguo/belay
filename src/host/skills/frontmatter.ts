@@ -10,7 +10,9 @@ const OVERSIZED_BODY_BYTES = 12 * 1024;
 
 export interface ParsedSkillFrontmatter {
   readonly frontmatter: SkillFrontmatter | null;
+  readonly frontmatterText: string;
   readonly body: string;
+  readonly bodyStartLine: number;
   readonly findings: readonly SkillAuditFinding[];
 }
 
@@ -117,30 +119,42 @@ function coerceMetadata(
 }
 
 function extractFrontmatterBlock(normalized: string):
-  | { readonly status: "found"; readonly yamlText: string; readonly body: string }
   | {
-      readonly status: "missing";
+      readonly status: "found";
+      readonly yamlText: string;
+      readonly frontmatterText: string;
+      readonly body: string;
+      readonly bodyStartLine: number;
     }
+  | { readonly status: "missing" }
   | { readonly status: "unclosed" } {
   if (!normalized.startsWith("---\n")) {
     return { status: "missing" };
   }
-  const scanLimit = normalized.length;
+  const scanPrefix = normalized.slice(0, MAX_FRONTMATTER_SCAN_BYTES);
+  const scanLimit = scanPrefix.length;
   let searchFrom = 4;
   while (searchFrom < scanLimit) {
-    const idx = normalized.indexOf("\n---", searchFrom);
+    const idx = scanPrefix.indexOf("\n---", searchFrom);
     if (idx === -1) {
       return { status: "unclosed" };
     }
     const afterDelim = idx + 4;
-    if (Buffer.byteLength(normalized.slice(0, afterDelim), "utf8") > MAX_FRONTMATTER_SCAN_BYTES) {
+    if (Buffer.byteLength(scanPrefix.slice(0, afterDelim), "utf8") > MAX_FRONTMATTER_SCAN_BYTES) {
       return { status: "unclosed" };
     }
     const nextChar = normalized[afterDelim];
     if (nextChar === "\n" || nextChar === undefined) {
       const yamlText = normalized.slice(4, idx);
       const bodyStart = nextChar === "\n" ? afterDelim + 1 : afterDelim;
-      return { status: "found", yamlText, body: normalized.slice(bodyStart) };
+      const frontmatterText = normalized.slice(0, bodyStart);
+      return {
+        status: "found",
+        yamlText,
+        frontmatterText,
+        body: normalized.slice(bodyStart),
+        bodyStartLine: frontmatterText.split("\n").length,
+      };
     }
     searchFrom = afterDelim;
   }
@@ -158,7 +172,7 @@ export function parseSkillFrontmatter(
 ): ParsedSkillFrontmatter {
   const findings: SkillAuditFinding[] = [];
   const stripped = rawContent.startsWith("\uFEFF") ? rawContent.slice(1) : rawContent;
-  const normalized = stripped.replaceAll("\r\n", "\n");
+  const normalized = stripped.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
 
   const block = extractFrontmatterBlock(normalized);
   if (block.status === "missing") {
@@ -179,7 +193,7 @@ export function parseSkillFrontmatter(
         suggestion: "Move detailed documentation into references/ to keep SKILL.md concise.",
       });
     }
-    return { frontmatter: null, body: normalized, findings };
+    return { frontmatter: null, frontmatterText: "", body: normalized, bodyStartLine: 1, findings };
   }
   if (block.status === "unclosed") {
     findings.push(
@@ -189,7 +203,7 @@ export function parseSkillFrontmatter(
         "Close YAML frontmatter with '---' within the first 64 KB of SKILL.md.",
       ),
     );
-    return { frontmatter: null, body: normalized, findings };
+    return { frontmatter: null, frontmatterText: "", body: normalized, bodyStartLine: 1, findings };
   }
 
   let parsedRaw: unknown;
@@ -208,7 +222,13 @@ export function parseSkillFrontmatter(
         "Fix YAML syntax and remove aliases, duplicate keys, or unsafe constructs.",
       ),
     );
-    return { frontmatter: null, body: block.body, findings };
+    return {
+      frontmatter: null,
+      frontmatterText: block.frontmatterText,
+      body: block.body,
+      bodyStartLine: block.bodyStartLine,
+      findings,
+    };
   }
 
   if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
@@ -219,7 +239,13 @@ export function parseSkillFrontmatter(
         "Define key/value fields such as name and description in frontmatter.",
       ),
     );
-    return { frontmatter: null, body: block.body, findings };
+    return {
+      frontmatter: null,
+      frontmatterText: block.frontmatterText,
+      body: block.body,
+      bodyStartLine: block.bodyStartLine,
+      findings,
+    };
   }
 
   const record = parsedRaw as Record<string, unknown>;
@@ -233,7 +259,13 @@ export function parseSkillFrontmatter(
         "Use only 'allowed-tools' (agentskills.io kebab-case format).",
       ),
     );
-    return { frontmatter: null, body: block.body, findings };
+    return {
+      frontmatter: null,
+      frontmatterText: block.frontmatterText,
+      body: block.body,
+      bodyStartLine: block.bodyStartLine,
+      findings,
+    };
   }
 
   const {
@@ -242,6 +274,7 @@ export function parseSkillFrontmatter(
     metadata: rawMetadata,
     ...rest
   } = record;
+  const findingsBeforeCoercion = findings.length;
   const candidate: Record<string, unknown> = { ...rest };
   if (hasKebabTools) {
     const mappedTools = coerceAllowedTools(kebabTools, fileLabel, findings);
@@ -261,6 +294,7 @@ export function parseSkillFrontmatter(
       candidate.metadata = coercedMeta;
     }
   }
+  const coercionFailed = findings.length > findingsBeforeCoercion;
 
   const bodyBytes = Buffer.byteLength(block.body, "utf8");
   if (bodyBytes > OVERSIZED_BODY_BYTES) {
@@ -271,6 +305,16 @@ export function parseSkillFrontmatter(
       evidence: `SKILL.md body is ${bodyBytes} bytes (exceeds ${OVERSIZED_BODY_BYTES})`,
       suggestion: "Move detailed documentation into references/ to keep SKILL.md concise.",
     });
+  }
+
+  if (coercionFailed) {
+    return {
+      frontmatter: null,
+      frontmatterText: block.frontmatterText,
+      body: block.body,
+      bodyStartLine: block.bodyStartLine,
+      findings,
+    };
   }
 
   const validated = SkillFrontmatterSchema.safeParse(candidate);
@@ -285,8 +329,20 @@ export function parseSkillFrontmatter(
         "Match the agentskills.io frontmatter schema (lowercase name, description, valid fields).",
       ),
     );
-    return { frontmatter: null, body: block.body, findings };
+    return {
+      frontmatter: null,
+      frontmatterText: block.frontmatterText,
+      body: block.body,
+      bodyStartLine: block.bodyStartLine,
+      findings,
+    };
   }
 
-  return { frontmatter: validated.data, body: block.body, findings };
+  return {
+    frontmatter: validated.data,
+    frontmatterText: block.frontmatterText,
+    body: block.body,
+    bodyStartLine: block.bodyStartLine,
+    findings,
+  };
 }

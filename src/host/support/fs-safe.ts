@@ -111,24 +111,46 @@ export function writeFileAtomic(
   }
 }
 
+function assertSecureDir(dirPath: string, label: string): void {
+  const stat = lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`${label} is not a real directory: ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`${label} is not owned by current uid: ${dirPath}`);
+  }
+  if ((stat.mode & 0o777) !== 0o700) {
+    throw new Error(`${label} must have mode 0700: ${dirPath}`);
+  }
+}
+
 /**
  * Creates or reuses an empty hooks directory (`<baseDir>/empty-hooks`) for
- * `git -c core.hooksPath=<dir>`. Fails closed if it is a symlink or non-empty.
+ * `git -c core.hooksPath=<dir>`. Fails closed if base or child is a symlink,
+ * wrong owner, non-0700 mode, or non-empty.
  */
 export function ensureEmptyHooksDir(baseDir: string): string {
   const resolvedBase = path.resolve(baseDir);
-  mkdirSync(resolvedBase, { recursive: true, mode: 0o700 });
-  const hooksDir = path.join(resolvedBase, "empty-hooks");
   try {
-    const stat = lstatSync(hooksDir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new Error(`Hooks directory path is not a real directory: ${hooksDir}`);
-    }
+    assertSecureDir(resolvedBase, "Hooks base directory");
   } catch (err) {
     if (getErrnoCode(err) !== "ENOENT") {
       throw err;
     }
-    mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+    mkdirSync(resolvedBase, { recursive: true, mode: 0o700 });
+    chmodSync(resolvedBase, 0o700);
+    assertSecureDir(resolvedBase, "Hooks base directory");
+  }
+  const hooksDir = path.join(resolvedBase, "empty-hooks");
+  try {
+    assertSecureDir(hooksDir, "Hooks directory");
+  } catch (err) {
+    if (getErrnoCode(err) !== "ENOENT") {
+      throw err;
+    }
+    mkdirSync(hooksDir, { mode: 0o700 });
+    chmodSync(hooksDir, 0o700);
+    assertSecureDir(hooksDir, "Hooks directory");
   }
   const entries = readdirSync(hooksDir);
   if (entries.length > 0) {

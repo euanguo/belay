@@ -11,6 +11,7 @@ import { isInsideRoot } from "../support/fs-safe.ts";
 import { hashCanonicalJson, sha256Hex } from "../support/hash.ts";
 import { normalizeRepoRelPath } from "../support/scope.ts";
 import { parseSkillFrontmatter } from "./frontmatter.ts";
+import { auditSkillsLockfile } from "./lockfile.ts";
 import {
   checkOrchestratorConflict,
   isBinaryAssetExempt,
@@ -60,6 +61,7 @@ function walkSkillTree(
   findings: SkillAuditFinding[],
   skillEntry: { raw: string | null },
 ): void {
+  if (stats.limitReported) return;
   if (depth > MAX_DEPTH) {
     pushSkillFinding(findings, {
       ruleId: "supply_chain_policy_bypass",
@@ -71,6 +73,7 @@ function walkSkillTree(
     return;
   }
   for (const name of readdirSync(currentDir).sort()) {
+    if (stats.limitReported) return;
     const fullPath = path.join(currentDir, name);
     const relPath = normalizeRepoRelPath(path.relative(realSkillRoot, fullPath));
     const stat = lstatSync(fullPath);
@@ -104,6 +107,7 @@ function walkSkillTree(
         findings,
         skillEntry,
       );
+      if (stats.limitReported) return;
       continue;
     }
     if (!stat.isFile()) continue;
@@ -196,7 +200,34 @@ export function auditSkillDirectory(input: {
     };
   }
 
-  const realRootDir = realpathSync(candidatePath);
+  let realRootDir: string;
+  try {
+    realRootDir = realpathSync(candidatePath);
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      pushSkillFinding(findings, {
+        ruleId: "symlink_escape",
+        severity: "error",
+        file: path.basename(candidatePath) || ".",
+        evidence: `Dangling symlink or missing skill directory target: ${input.dirPath}`,
+        suggestion: "Remove broken symlinks or restore the target skill directory.",
+      });
+      return {
+        rootDir: candidatePath,
+        entryPath: path.join(candidatePath, "SKILL.md"),
+        frontmatter: null,
+        body: "",
+        assets: [],
+        contentSha256: sha256Hex("dangling-symlink"),
+        auditFindings: findings,
+      };
+    }
+    throw err;
+  }
   const manifest: { relPath: string; fileSha256: string }[] = [];
   const assets: SkillAssetRef[] = [];
   const skillEntry: { raw: string | null } = { raw: null };
@@ -219,14 +250,16 @@ export function auditSkillDirectory(input: {
     frontmatter = parsed.frontmatter;
     body = parsed.body;
     findings.push(...parsed.findings);
-    const frontmatterText = skillEntry.raw.slice(
-      0,
-      Math.max(0, skillEntry.raw.length - body.length),
-    );
-    if (frontmatterText.length > 0) {
-      scanSkillTextContent("SKILL.md", frontmatterText, findings, { isSkillBody: false });
+    if (parsed.frontmatterText.length > 0) {
+      scanSkillTextContent("SKILL.md", parsed.frontmatterText, findings, {
+        isSkillBody: false,
+        lineOffset: 0,
+      });
     }
-    scanSkillTextContent("SKILL.md", body, findings, { isSkillBody: true });
+    scanSkillTextContent("SKILL.md", body, findings, {
+      isSkillBody: true,
+      lineOffset: parsed.bodyStartLine - 1,
+    });
   }
 
   if (frontmatter !== null && frontmatter.name !== dirName) {
@@ -256,51 +289,6 @@ export function auditSkillDirectory(input: {
 function fallbackFrontmatter(dirName: string): SkillFrontmatter {
   const safeName = /^[a-z0-9][a-z0-9-]{0,63}$/u.test(dirName) ? dirName : "invalid-skill";
   return { name: safeName, description: "Invalid or missing SKILL.md frontmatter" };
-}
-
-interface LockEntry {
-  readonly name: string;
-  readonly relPath: string;
-  readonly sha256?: string;
-}
-
-function collectLockEntries(raw: unknown): LockEntry[] {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return [];
-  }
-  const obj = raw as Record<string, unknown>;
-  const container = Object.hasOwn(obj, "skills") ? obj.skills : obj;
-  const entries: LockEntry[] = [];
-  if (Array.isArray(container)) {
-    for (const item of container) {
-      if (typeof item === "object" && item !== null) {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.path === "string") {
-          entries.push({
-            name: typeof rec.name === "string" ? rec.name : path.basename(rec.path),
-            relPath: rec.path,
-            ...(typeof rec.sha256 === "string" ? { sha256: rec.sha256 } : {}),
-          });
-        }
-      }
-    }
-    return entries;
-  }
-  if (typeof container === "object" && container !== null) {
-    for (const [name, item] of Object.entries(container as Record<string, unknown>)) {
-      if (typeof item === "object" && item !== null) {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.path === "string") {
-          entries.push({
-            name,
-            relPath: rec.path,
-            ...(typeof rec.sha256 === "string" ? { sha256: rec.sha256 } : {}),
-          });
-        }
-      }
-    }
-  }
-  return entries;
 }
 
 function scanSkillsRoot(
@@ -367,86 +355,22 @@ export function discoverAndAuditSkills(input: {
     scanSkillsRoot(realRepoRoot, globalDir, "global_agents", seenNames, bundles);
   }
 
-  const lockPath = path.join(realRepoRoot, "skills-lock.json");
-  if (!existsSync(lockPath)) {
-    return { bundles, lockfileFindings };
-  }
-
-  let rawLock: unknown;
-  try {
-    rawLock = JSON.parse(readFileSync(lockPath, "utf8"));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    pushSkillFinding(lockfileFindings, {
-      ruleId: "supply_chain_policy_bypass",
-      severity: "error",
-      file: "skills-lock.json",
-      evidence: `Malformed skills-lock.json: ${msg}`,
-      suggestion: "Fix JSON syntax in skills-lock.json.",
-    });
-    return { bundles, lockfileFindings };
-  }
-
-  for (const entry of collectLockEntries(rawLock)) {
-    if (path.isAbsolute(entry.relPath) || entry.relPath.includes("\0")) {
-      pushSkillFinding(lockfileFindings, {
-        ruleId: "supply_chain_policy_bypass",
-        severity: "error",
-        file: "skills-lock.json",
-        evidence: `Lockfile entry '${entry.name}' uses an absolute or invalid path: ${entry.relPath}`,
-        suggestion: "Use relative paths strictly inside the repository root.",
-      });
-      continue;
-    }
-    const absTarget = path.resolve(realRepoRoot, entry.relPath);
-    if (
-      !isInsideRoot(realRepoRoot, absTarget) ||
-      !existsSync(absTarget) ||
-      !lstatSync(realpathSync(absTarget)).isDirectory()
-    ) {
-      pushSkillFinding(lockfileFindings, {
-        ruleId: "symlink_escape",
-        severity: "error",
-        file: "skills-lock.json",
-        evidence: `Lockfile entry '${entry.name}' escapes repository root or is not a directory: ${entry.relPath}`,
-        suggestion: "Pin relative paths that resolve to existing directories inside the repo.",
-      });
-      continue;
-    }
-    const audited = auditSkillDirectory({
-      repoPath: realRepoRoot,
-      dirPath: absTarget,
-      allowedRoot: realRepoRoot,
-      expectedName: entry.name,
-    });
-    const entryFindings = [...audited.auditFindings];
-    if (
-      entry.sha256 !== undefined &&
-      entry.sha256.trim().toLowerCase() !== audited.contentSha256.toLowerCase()
-    ) {
-      const mismatch: SkillAuditFinding = {
-        ruleId: "supply_chain_policy_bypass",
-        severity: "error",
-        file: "skills-lock.json",
-        evidence: `Lockfile sha256 mismatch for '${entry.name}': expected ${entry.sha256.slice(0, 16)}..., got ${audited.contentSha256.slice(0, 16)}...`,
-        suggestion: "Update skills-lock.json only after reviewing changed skill files.",
-      };
-      entryFindings.push(mismatch);
-      lockfileFindings.push(mismatch);
-    }
-    const fallback = fallbackFrontmatter(entry.name);
-    bundles.push({
-      name: audited.frontmatter?.name ?? fallback.name,
-      rootDir: audited.rootDir,
-      entryPath: audited.entryPath,
-      frontmatter: audited.frontmatter ?? fallback,
-      body: audited.body.slice(0, 2_000_000),
-      assets: audited.assets.slice(0, MAX_FILES),
-      contentSha256: audited.contentSha256,
-      source: "lockfile",
-      auditFindings: entryFindings.slice(0, MAX_FILES),
-    });
-  }
+  auditSkillsLockfile({
+    realRepoRoot,
+    maxFileBytes: MAX_FILE_BYTES,
+    maxFiles: MAX_FILES,
+    seenNames,
+    bundles,
+    lockfileFindings,
+    auditDir: (dirPath, expectedName) =>
+      auditSkillDirectory({
+        repoPath: realRepoRoot,
+        dirPath,
+        allowedRoot: realRepoRoot,
+        expectedName,
+      }),
+    fallbackFrontmatter,
+  });
 
   return { bundles, lockfileFindings };
 }

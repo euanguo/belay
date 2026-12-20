@@ -1,11 +1,11 @@
 import { createPublicKey } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { BELAY_BRANDING } from "../../domain/index.ts";
 import { generateEd25519KeyPair } from "../../host/crypto/receipt-signing.ts";
-import { writeFileAtomic } from "../../host/support/fs-safe.ts";
+import { isInsideRoot, writeFileAtomic } from "../../host/support/fs-safe.ts";
 
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/u;
 const TRUSTED_KEYS_FILENAME = "trusted-keys.json";
@@ -48,26 +48,54 @@ function assertEd25519PublicKeyPem(pem: string): string {
 /**
  * Resolves the out-of-repo Belay trust keyring directory.
  * Defaults to `~/.config/belay` (overridable via `BELAY_KEYS_DIR` or explicit arg).
+ * When `repoPath` is provided, rejects any keyring located inside the repository.
  */
-export function resolveBelayKeysDir(overrideDir?: string): string {
+export function resolveBelayKeysDir(overrideDir?: string, repoPath?: string): string {
+  let resolved: string;
   if (overrideDir !== undefined && overrideDir.trim().length > 0) {
-    return path.resolve(overrideDir.trim());
+    resolved = path.resolve(overrideDir.trim());
+  } else {
+    const envDir = process.env.BELAY_KEYS_DIR?.trim();
+    resolved =
+      envDir && envDir.length > 0
+        ? path.resolve(envDir)
+        : path.join(homedir(), ".config", BELAY_BRANDING.id);
   }
-  const envDir = process.env.BELAY_KEYS_DIR?.trim();
-  if (envDir && envDir.length > 0) {
-    return path.resolve(envDir);
+  if (
+    repoPath !== undefined &&
+    repoPath.trim().length > 0 &&
+    isInsideRoot(path.resolve(repoPath), resolved)
+  ) {
+    throw new Error(
+      `UNTRUSTED_KEYS_DIR: keyring directory '${resolved}' must be outside target repository`,
+    );
   }
-  return path.join(homedir(), ".config", BELAY_BRANDING.id);
+  return resolved;
 }
 
-function trustedKeysFilePath(keysDir?: string): string {
-  return path.join(resolveBelayKeysDir(keysDir), TRUSTED_KEYS_FILENAME);
+function trustedKeysFilePath(keysDir?: string, repoPath?: string): string {
+  return path.join(resolveBelayKeysDir(keysDir, repoPath), TRUSTED_KEYS_FILENAME);
 }
 
-export function loadTrustedKeys(keysDir?: string): Record<string, string> {
-  const filePath = trustedKeysFilePath(keysDir);
-  if (!existsSync(filePath)) {
-    return {};
+export function loadTrustedKeys(keysDir?: string, repoPath?: string): Record<string, string> {
+  const filePath = trustedKeysFilePath(keysDir, repoPath);
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return {};
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(
+      `UNTRUSTED_KEYS_DIR: trusted-keys.json must be a regular non-symlink file (${filePath})`,
+    );
   }
   const raw = readFileSync(filePath, "utf8");
   const parsed = TrustedKeysFileSchema.parse(JSON.parse(raw));

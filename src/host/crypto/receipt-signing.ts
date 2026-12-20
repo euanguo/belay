@@ -49,7 +49,9 @@ export function signReceipt(
   receipt: Omit<ExternalEvidenceReceipt, "signature">,
   key: ReceiptSignatureKey,
 ): ExternalEvidenceReceipt {
-  const base = receiptWithoutSignature(receipt);
+  const base = ExternalEvidenceReceiptSchema.omit({ signature: true }).parse(
+    receiptWithoutSignature(receipt),
+  );
   const sig = sign(null, canonicalPayload(base), key.privateKeyPem);
   return ExternalEvidenceReceiptSchema.parse({
     ...base,
@@ -81,7 +83,7 @@ export function verifyReceiptSignature(
     return { valid: false, reason: "INVALID_SIGNATURE" };
   }
   const sigBytes = Buffer.from(encoded, "base64");
-  if (sigBytes.length !== ED25519_SIGNATURE_BYTES) {
+  if (sigBytes.length !== ED25519_SIGNATURE_BYTES || sigBytes.toString("base64") !== encoded) {
     return { valid: false, reason: "INVALID_SIGNATURE" };
   }
   try {

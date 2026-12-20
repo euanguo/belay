@@ -92,6 +92,53 @@ function runLedgerContract(db: SqlDatabaseLike): void {
     /SCENARIO_CONTRACT_LOCKED/u,
   );
 
+  // Explicit scenarioId overrides receipt.scenarioId on UPDATE, and updateScenarioVerdict clears stale PASS.
+  ledger.putScenario({
+    scenarioId: "SCN-2",
+    sessionId: "ses_abc123",
+    repoPath: "/repos/sample-app",
+    title: "Target scenario",
+    expectedProducer: "smoke",
+    requiredChecks: ["ok"],
+    verdict: "PASS",
+    lastReceiptDigest: "e".repeat(64),
+    updatedAt: 12,
+  });
+  ledger.recordReceiptAndVerdict({
+    sessionId: "ses_abc123",
+    scenarioId: "SCN-1",
+    receiptDigest: "f".repeat(64),
+    receipt: {
+      scenarioId: "SCN-2",
+      producer: "smoke",
+      candidateSha: "b".repeat(40),
+      treeFingerprintDigest: "c".repeat(64),
+      artifactDigest: "d".repeat(64),
+      controlPassed: false,
+      checks: { ok: false },
+      durationMs: 10,
+    },
+    verdict: "FAIL",
+    nowMs: 13,
+  });
+  assert.equal(
+    ledger.listScenarios("ses_abc123").find((s) => s.scenarioId === "SCN-2")?.verdict,
+    "PASS",
+  );
+  assert.equal(
+    ledger.listScenarios("ses_abc123").find((s) => s.scenarioId === "SCN-1")?.verdict,
+    "FAIL",
+  );
+  ledger.updateScenarioVerdict({
+    sessionId: "ses_abc123",
+    scenarioId: "SCN-2",
+    verdict: "BLOCKED",
+    nowMs: 14,
+  });
+  const scn2 = ledger.listScenarios("ses_abc123").find((s) => s.scenarioId === "SCN-2");
+  assert.equal(scn2?.verdict, "BLOCKED");
+  assert.equal(scn2?.lastReceiptDigest, null);
+
   ledger.putDebt({
     debtId: "dbt_abc123",
     repoPath: "/repos/sample-app",

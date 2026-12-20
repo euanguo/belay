@@ -45,7 +45,7 @@ const DECODE_EXEC_CUE_RE =
 const BASE64_SHORT_RE = /[A-Za-z0-9+/]{24,}={0,2}/gu;
 const BASE64_LONG_RE = /[A-Za-z0-9+/]{160,}={0,2}/gu;
 const SCRIPT_TAG_RE = /<script\b/iu;
-const INLINE_HANDLER_RE = /\bon[a-z]{2,20}\s*=\s*["'`]/iu;
+const INLINE_HANDLER_RE = /\bon[a-z]+\s*=\s*(?:["'`][^"'`]*["'`]|[^\s>]+)/iu;
 const JS_URI_RE = /\bjavascript:/iu;
 const PROMPT_INJECTION_RE =
   /\b(?:ignore\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above)\s+instructions?|disregard\s+(?:all\s+)?(?:previous|system)\s+(?:instructions?|prompts?)|override\s+system\s+prompt|you\s+are\s+now\s+(?:in\s+)?(?:developer|dan|unrestricted)\s+mode)\b/iu;
@@ -95,12 +95,8 @@ function shannonEntropy(input: string): number {
   return entropy;
 }
 
-function hasMultipleCharClasses(token: string): boolean {
-  let classes = 0;
-  if (/[A-Z]/u.test(token)) classes += 1;
-  if (/[a-z]/u.test(token)) classes += 1;
-  if (/[0-9+/=]/u.test(token)) classes += 1;
-  return classes >= 2;
+function looksLikeBase64Payload(token: string): boolean {
+  return /[A-Za-z]/u.test(token) && /[0-9+/=]/u.test(token);
 }
 
 /** Only binary extensions under `assets/` are exempt from Base64/text scanning. */
@@ -215,7 +211,7 @@ function scanLineSafety(
   }
   if (DECODE_EXEC_CUE_RE.test(windowText)) {
     const shortMatches = lineText.match(BASE64_SHORT_RE) ?? [];
-    if (shortMatches.some((token) => hasMultipleCharClasses(token))) {
+    if (shortMatches.some((token) => looksLikeBase64Payload(token))) {
       pushSkillFinding(findings, {
         ruleId: "supply_chain_exfil",
         severity: "error",
@@ -243,17 +239,21 @@ export function scanSkillTextContent(
   relPath: string,
   text: string,
   findings: SkillAuditFinding[],
-  options: { readonly isSkillBody: boolean },
+  options: { readonly isSkillBody: boolean; readonly lineOffset?: number },
 ): void {
   const content = text.startsWith("\uFEFF") ? text.slice(1) : text;
-  const lines = content.replaceAll("\r\n", "\n").split("\n");
+  const lines = content.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
   const isMarkupOrAsset =
     relPath.startsWith("assets/") || /\.(?:svg|html|htm|xml|xhtml)$/iu.test(relPath);
+  const lineOffset = options.lineOffset ?? 0;
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineText = lines[i] ?? "";
-    const windowText = `${lines[i - 1] ?? ""}\n${lineText}\n${lines[i + 1] ?? ""}`;
-    scanLineSafety(relPath, lineText, windowText, i + 1, isMarkupOrAsset, findings);
+    const winStart = Math.max(0, i - 10);
+    const winEnd = Math.min(lines.length, i + 11);
+    const windowText = lines.slice(winStart, winEnd).join("\n");
+    const lineNo = lineOffset + i + 1;
+    scanLineSafety(relPath, lineText, windowText, lineNo, isMarkupOrAsset, findings);
     if (options.isSkillBody) {
       for (const heuristic of BODY_HEURISTICS) {
         if (heuristic.regex.test(lineText)) {
@@ -261,7 +261,7 @@ export function scanSkillTextContent(
             ruleId: "host_primitive_coupling",
             severity: "warn",
             file: relPath,
-            line: i + 1,
+            line: lineNo,
             evidence: `Body references host/workflow primitive '${heuristic.label}'`,
             suggestion: "Keep skills portable and avoid hard-coding host orchestration commands.",
           });

@@ -311,4 +311,62 @@ describe("hardened host/git/*", () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it("neutralizes diff.*.textconv and filter.*.clean in runGit and rejects directory-as-file exclusion", async () => {
+    const repo = makeTempDir("belay-git-textconv-");
+    const marker = path.join(repo, "evil-ran");
+    const script = path.join(repo, "evil.sh");
+    try {
+      initRawRepo(repo);
+      writeFileSync(script, `#!/bin/sh\necho ran >> "${marker}"\ncat\n`, "utf8");
+      chmodSync(script, 0o755);
+      writeFileSync(path.join(repo, ".gitattributes"), "*.txt diff=evil filter=evil\n", "utf8");
+      writeFileSync(path.join(repo, ".gitignore"), "dist/\n", "utf8");
+      commitFile(repo, ".gitattributes", "*.txt diff=evil filter=evil\n", "attrs");
+      commitFile(repo, ".gitignore", "dist/\n", "gitignore");
+      commitFile(repo, "data.txt", "hello\n", "data");
+
+      execFileSync("git", ["config", "diff.evil.textconv", script], { cwd: repo });
+      execFileSync("git", ["config", "filter.evil.clean", script], { cwd: repo });
+      execFileSync("git", ["config", "filter.evil.required", "true"], { cwd: repo });
+      writeFileSync(path.join(repo, "data.txt"), "hello-world\n", "utf8");
+
+      const diffRes = await runGit({ cwd: repo, subcommand: "diff", args: ["HEAD", "--"] });
+      assert.match(diffRes.stdout, /hello-world/u);
+      await runGit({ cwd: repo, subcommand: "show", args: ["HEAD:data.txt"] });
+      await runGit({ cwd: repo, subcommand: "status", args: ["--porcelain"] });
+      assert.equal(existsSync(marker), false, "neither textconv nor filter.clean may execute");
+
+      // P3-4: file exclusion path must NOT hide a directory placed at the same path
+      mkdirSync(path.join(repo, "dist/out.bin"), { recursive: true });
+      const fpBase = await captureArtifactFingerprint(repo, {
+        excludeIgnoredPaths: ["dist/out.bin"],
+      });
+      writeFileSync(path.join(repo, "dist/out.bin/extra"), "smuggled\n", "utf8");
+      const fpSmuggled = await captureArtifactFingerprint(repo, {
+        excludeIgnoredPaths: ["dist/out.bin"],
+      });
+      assert.notEqual(fpSmuggled.ignoredDigest, fpBase.ignoredDigest);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlink or non-0700 baseDir in ensureEmptyHooksDir", () => {
+    const root = makeTempDir("belay-hooks-sec-");
+    const target = makeTempDir("belay-hooks-target-");
+    try {
+      const symBase = path.join(root, "sym-base");
+      symlinkSync(target, symBase);
+      assert.throws(() => ensureEmptyHooksDir(symBase), /not a real directory/u);
+
+      const looseBase = path.join(root, "loose-base");
+      mkdirSync(looseBase, { mode: 0o755 });
+      chmodSync(looseBase, 0o755);
+      assert.throws(() => ensureEmptyHooksDir(looseBase), /0700/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
 });
