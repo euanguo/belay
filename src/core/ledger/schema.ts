@@ -188,6 +188,22 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_belay_worktrees_session_status
    ON belay_worktrees(session_id, status)`,
+  `CREATE TABLE IF NOT EXISTS belay_loop_state (
+    session_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES belay_sessions(session_id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS belay_repo_leases (
+    canonical_repo_path TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_pid INTEGER NOT NULL,
+    process_start_time TEXT,
+    delegation_token_hash TEXT,
+    delegated_worktree_path TEXT,
+    heartbeat_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
 ];
 
 export function applyBelaySchema(exec: (sql: string) => void): void {

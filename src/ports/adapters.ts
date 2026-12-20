@@ -6,6 +6,7 @@ export const AUTHORITY_ACTION_KINDS = [
   "global_policy_update",
   "delivery_signoff",
   "debt_waive",
+  "breaker_reset",
 ] as const;
 export type AuthorityActionKind = (typeof AUTHORITY_ACTION_KINDS)[number];
 

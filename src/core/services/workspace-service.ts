@@ -32,6 +32,21 @@ export interface WorkspaceCommitInput {
 
 export function createWorkspaceService(ctx: CoreServiceContext) {
   const debtOps = createWorkspaceDebtOps(ctx);
+  function resolveSessionAndActiveWorktree(sessionId: string, repoPath: string) {
+    const existing = ctx.stores.ledger.getSessionById(sessionId);
+    const activeWt =
+      existing !== null
+        ? (ctx.stores.workspace
+            .listWorktrees(existing.sessionId)
+            .find((wt) => wt.status === "active" && wt.worktreePath === repoPath) ?? null)
+        : null;
+    const session = requireSession(
+      ctx.stores,
+      activeWt !== null ? { sessionId } : { sessionId, repoPath },
+    );
+    return { session, activeWt };
+  }
+
   async function fingerprint(input: { readonly repoPath: string; readonly hostId?: string }) {
     const { host } = await resolveHost(ctx.hostRouter, input.hostId);
     const fp = await host.captureFingerprint({ repoPath: input.repoPath });
@@ -47,10 +62,7 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
     readonly hostId?: string;
     readonly label?: string;
   }) {
-    const session = requireSession(ctx.stores, {
-      sessionId: input.sessionId,
-      repoPath: input.repoPath,
-    });
+    const { session } = resolveSessionAndActiveWorktree(input.sessionId, input.repoPath);
     const { host } = await resolveHost(ctx.hostRouter, input.hostId);
     const cp = await host.prepareCheckpoint({
       repoPath: input.repoPath,
@@ -66,10 +78,7 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
     readonly hostId?: string;
     readonly targetSha?: string;
   }) {
-    const session = requireSession(ctx.stores, {
-      sessionId: input.sessionId,
-      repoPath: input.repoPath,
-    });
+    const { session } = resolveSessionAndActiveWorktree(input.sessionId, input.repoPath);
     const targetSha = input.targetSha ?? session.checkpointSha;
     if (targetSha === null) {
       throw new BelayServiceError(
@@ -275,10 +284,7 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
     readonly commit: StoredCommitRecord;
     readonly excusedFindings: readonly AntiGoodhartFinding[];
   }> {
-    const session = requireSession(ctx.stores, {
-      sessionId: input.sessionId,
-      repoPath: input.repoPath,
-    });
+    const { session, activeWt } = resolveSessionAndActiveWorktree(input.sessionId, input.repoPath);
     const runningRounds = ctx.stores.review.listRounds(session.sessionId, "running");
     if (runningRounds.length > 0) {
       throw new BelayServiceError(
@@ -287,14 +293,23 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
       );
     }
     const { host } = await resolveHost(ctx.hostRouter, input.hostId);
+    const expectedBranch = activeWt !== null ? activeWt.branch : session.targetBranch;
+    const baseRef = activeWt !== null ? activeWt.baseSha : session.baseSha;
+    const activeBranch = await host.readCurrentBranch({ repoPath: input.repoPath });
+    if (activeBranch !== expectedBranch) {
+      throw new BelayServiceError(
+        "BRANCH_MISMATCH",
+        `Active branch is "${activeBranch ?? "(detached)"}", expected "${expectedBranch}".`,
+      );
+    }
     const fp = await host.captureFingerprint({ repoPath: input.repoPath });
     const trusted = await host.loadTrustedConfig({
       repoPath: input.repoPath,
-      baseRef: session.baseSha ?? fp.headSha,
+      baseRef: baseRef ?? fp.headSha,
     });
     const antiGoodhart = await host.evaluateAntiGoodhart({
       repoPath: input.repoPath,
-      ...(session.baseSha !== null ? { baseRef: session.baseSha } : {}),
+      ...(baseRef !== null ? { baseRef } : {}),
       config: trusted.config,
     });
     const reviewFindings = ctx.stores.review.listFindings({ sessionId: session.sessionId });
@@ -306,7 +321,7 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
     const decision = evaluateCommitReadiness({
       message: input.message,
       repoPath: session.repoPath,
-      targetBranch: session.targetBranch,
+      targetBranch: expectedBranch,
       protectedBranches: trusted.config.protectedBranches,
       ...(input.expectedHeadSha !== undefined ? { expectedHeadSha: input.expectedHeadSha } : {}),
       actualHeadSha: fp.headSha,
@@ -336,7 +351,7 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
       commitId: makePrefixedId("cmt", ctx.hash),
       sessionId: session.sessionId,
       repoPath: session.repoPath,
-      branch: session.targetBranch,
+      branch: expectedBranch,
       sha: committed.sha,
       parentSha: committed.parentSha,
       message: input.message.trim(),

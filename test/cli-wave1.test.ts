@@ -49,32 +49,72 @@ function runCli(
 }
 
 describe("Belay Wave 1B modular CLI integration", () => {
-  it("emits zero ExperimentalWarning on doctor, fingerprint, keys, skill, and --help", () => {
+  it("emits zero ExperimentalWarning on doctor, fingerprint, keys, skill, hooks, and --help (and no static node:sqlite import)", () => {
     const repo = makeTempDir("belay-cli-warn-");
     const keysDir = makeTempDir("belay-cli-keys-warn-");
     try {
       initRepo(repo);
       commitFile(repo, "README.md", "# test\n", "init");
 
-      const commands: readonly (readonly string[])[] = [
-        ["--help"],
-        ["doctor", "--repo", repo],
-        ["fingerprint", "--repo", repo, "--json"],
-        ["audit", "--repo", repo],
-        ["skill", "list", "--repo", repo],
-        ["keys", "list", "--keys-dir", keysDir],
+      // Static ESM import graph check from compiled dist/cli/index.js (catches regressions on Node 24 too).
+      const visited = new Set<string>();
+      const queue = [CLI_BIN];
+      const staticImportRe =
+        /(?:^|\n)\s*(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["']([^"']+)["']/gu;
+      while (queue.length > 0) {
+        const current = queue.pop() as string;
+        if (visited.has(current)) continue;
+        visited.add(current);
+        const src = readFileSync(current, "utf8");
+        for (const match of src.matchAll(staticImportRe)) {
+          const spec = match[1];
+          if (spec === undefined) continue;
+          assert.notEqual(
+            spec,
+            "node:sqlite",
+            `static node:sqlite import reachable from dist/cli/index.js via ${path.relative(process.cwd(), current)}`,
+          );
+          if (spec.startsWith(".")) {
+            const resolved = path.resolve(path.dirname(current), spec);
+            if (resolved.endsWith(".js") && !visited.has(resolved)) {
+              queue.push(resolved);
+            }
+          }
+        }
+      }
+      assert.ok(visited.size >= 5, "expected to traverse compiled dist/cli import graph");
+
+      const commands: readonly { readonly args: readonly string[]; readonly input?: string }[] = [
+        { args: ["--help"] },
+        { args: ["doctor", "--repo", repo] },
+        { args: ["fingerprint", "--repo", repo, "--json"] },
+        { args: ["audit", "--repo", repo] },
+        { args: ["skill", "list", "--repo", repo] },
+        { args: ["keys", "list", "--keys-dir", keysDir] },
+        {
+          args: ["hook", "pre-edit", "--repo", repo],
+          input: JSON.stringify({ path: "README.md" }),
+        },
+        {
+          args: ["hook", "post-edit", "--repo", repo],
+          input: JSON.stringify({ path: "README.md" }),
+        },
       ];
-      for (const args of commands) {
-        const res = runCli(args, repo);
+      for (const cmd of commands) {
+        const res = spawnSync(process.execPath, [CLI_BIN, ...cmd.args], {
+          cwd: repo,
+          encoding: "utf8",
+          ...(cmd.input !== undefined ? { input: cmd.input } : {}),
+        });
         assert.equal(
           res.status,
           0,
-          `expected exit 0 for ${args.join(" ")}, got stderr=${res.stderr}`,
+          `expected exit 0 for ${cmd.args.join(" ")}, got stderr=${res.stderr}`,
         );
         assert.equal(
           res.stderr.includes("ExperimentalWarning"),
           false,
-          `unexpected ExperimentalWarning for ${args.join(" ")}: ${res.stderr}`,
+          `unexpected ExperimentalWarning for ${cmd.args.join(" ")}: ${res.stderr}`,
         );
       }
     } finally {

@@ -1,3 +1,4 @@
+import { withScopedRepoLease } from "../adapters/local/lease.ts";
 import { BelayServiceError, formatKv, formatToonTable } from "../core/index.ts";
 import { emitAci, getAction, type HandlerContext, resolveSession } from "./handler-ctx.ts";
 import {
@@ -18,6 +19,22 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   const action = getAction(rawArgs);
   const emit = (spillName: string, text: string, format?: "concise" | "detailed") =>
     emitAci(rt, spillName, text, format);
+  const withLease = <T>(
+    sessionId: string,
+    allowDelegation: boolean,
+    fn: () => Promise<T>,
+  ): Promise<T> =>
+    withScopedRepoLease(
+      {
+        canonicalRepoRoot: ctx.repoCtx.canonicalRepoRoot,
+        dbPath: ctx.repoCtx.dbPath,
+        sessionId,
+        ownerPid: process.pid,
+        ...(allowDelegation ? { repoPath: ctx.repoCtx.repoPath } : {}),
+        allowDelegation,
+      },
+      fn,
+    );
 
   if (action === "fingerprint") {
     const args = WorkspaceFingerprintSchema.parse(rawArgs);
@@ -36,11 +53,13 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "checkpoint") {
     const args = WorkspaceCheckpointSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const cp = await rt.services.workspace.checkpoint({
-      sessionId: session.sessionId,
-      repoPath: ctx.repoCtx.repoPath,
-      ...(args.label !== undefined ? { label: args.label } : {}),
-    });
+    const cp = await withLease(session.sessionId, true, () =>
+      rt.services.workspace.checkpoint({
+        sessionId: session.sessionId,
+        repoPath: ctx.repoCtx.repoPath,
+        ...(args.label !== undefined ? { label: args.label } : {}),
+      }),
+    );
     return emit(
       "workspace-checkpoint",
       formatKv([
@@ -54,22 +73,26 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "rollback") {
     const args = WorkspaceRollbackSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const res = await rt.services.workspace.rollback({
-      sessionId: session.sessionId,
-      repoPath: ctx.repoCtx.repoPath,
-      ...(args.targetSha !== undefined ? { targetSha: args.targetSha } : {}),
-    });
+    const res = await withLease(session.sessionId, true, () =>
+      rt.services.workspace.rollback({
+        sessionId: session.sessionId,
+        repoPath: ctx.repoCtx.repoPath,
+        ...(args.targetSha !== undefined ? { targetSha: args.targetSha } : {}),
+      }),
+    );
     return emit("workspace-rollback", formatKv([["head_sha", res.headSha]]), args.format);
   }
   if (action === "worktree_create") {
     const args = WorkspaceWorktreeCreateSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const wt = await rt.services.workspace.worktreeCreate({
-      sessionId: session.sessionId,
-      repoPath: ctx.repoCtx.repoPath,
-      label: args.label,
-      ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
-    });
+    const wt = await withLease(session.sessionId, false, () =>
+      rt.services.workspace.worktreeCreate({
+        sessionId: session.sessionId,
+        repoPath: ctx.repoCtx.repoPath,
+        label: args.label,
+        ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
+      }),
+    );
     return emit(
       "worktree-create",
       formatKv([
@@ -98,12 +121,14 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "worktree_merge") {
     const args = WorkspaceWorktreeMergeSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const res = await rt.services.workspace.worktreeMerge({
-      sessionId: session.sessionId,
-      worktreeId: args.worktreeId,
-      ...(args.message !== undefined ? { message: args.message } : {}),
-      ...(args.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
-    });
+    const res = await withLease(session.sessionId, false, () =>
+      rt.services.workspace.worktreeMerge({
+        sessionId: session.sessionId,
+        worktreeId: args.worktreeId,
+        ...(args.message !== undefined ? { message: args.message } : {}),
+        ...(args.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
+      }),
+    );
     return emit(
       "worktree-merge",
       formatKv([
@@ -117,12 +142,14 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "worktree_cleanup") {
     const args = WorkspaceWorktreeCleanupSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const res = await rt.services.workspace.worktreeCleanup({
-      sessionId: session.sessionId,
-      worktreeId: args.worktreeId,
-      ...(args.deleteBranch !== undefined ? { deleteBranch: args.deleteBranch } : {}),
-      ...(args.force !== undefined ? { force: args.force } : {}),
-    });
+    const res = await withLease(session.sessionId, false, () =>
+      rt.services.workspace.worktreeCleanup({
+        sessionId: session.sessionId,
+        worktreeId: args.worktreeId,
+        ...(args.deleteBranch !== undefined ? { deleteBranch: args.deleteBranch } : {}),
+        ...(args.force !== undefined ? { force: args.force } : {}),
+      }),
+    );
     return emit(
       "worktree-cleanup",
       formatKv([
@@ -136,14 +163,16 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "commit") {
     const args = WorkspaceCommitSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const res = await rt.services.workspace.commit({
-      sessionId: session.sessionId,
-      repoPath: ctx.repoCtx.repoPath,
-      message: args.message,
-      ...(args.paths !== undefined ? { paths: args.paths } : {}),
-      ...(args.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
-      ...(args.justifications !== undefined ? { justifications: args.justifications } : {}),
-    });
+    const res = await withLease(session.sessionId, true, () =>
+      rt.services.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: ctx.repoCtx.repoPath,
+        message: args.message,
+        ...(args.paths !== undefined ? { paths: args.paths } : {}),
+        ...(args.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
+        ...(args.justifications !== undefined ? { justifications: args.justifications } : {}),
+      }),
+    );
     return emit(
       "workspace-commit",
       formatKv([
@@ -159,13 +188,15 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
   if (action === "debt_add") {
     const args = WorkspaceDebtAddSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
-    const debt = await rt.services.workspace.debtAdd({
-      sessionId: session.sessionId,
-      repoPath: ctx.repoCtx.repoPath,
-      kind: args.kind,
-      scopeRef: args.scopeRef,
-      reason: args.reason,
-    });
+    const debt = await withLease(session.sessionId, false, () =>
+      rt.services.workspace.debtAdd({
+        sessionId: session.sessionId,
+        repoPath: ctx.repoCtx.repoPath,
+        kind: args.kind,
+        scopeRef: args.scopeRef,
+        reason: args.reason,
+      }),
+    );
     return emit(
       "debt-add",
       formatKv([

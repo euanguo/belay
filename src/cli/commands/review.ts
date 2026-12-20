@@ -1,13 +1,20 @@
 import path from "node:path";
 import type { Command } from "commander";
-import { createLocalHostPort, createLocalHostRouter } from "../../adapters/local/host.ts";
+import {
+  createLocalHostPort,
+  createLocalHostRouter,
+  isBelayConfigDirty,
+  loadBelayConfig,
+} from "../../adapters/local/host.ts";
 import { createLocalClock, createLocalHash } from "../../adapters/local/runtime.ts";
-import { createReviewService } from "../../core/index.ts";
+import { createSubprocessVerifier } from "../../adapters/local/subprocess-verifier.ts";
+import { BelayServiceError, createReviewService } from "../../core/index.ts";
 import {
   FindingSeveritySchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
 } from "../../domain/index.ts";
+import { readHeadSha } from "../../host/index.ts";
 import { CliError, openStoresLazy, resolveRepoContext } from "../shared.ts";
 
 export function registerReviewCommands(program: Command): void {
@@ -17,41 +24,126 @@ export function registerReviewCommands(program: Command): void {
 
   review
     .command("start")
-    .description("Start a blind review round (requires configured VerifierPort in Wave 3)")
+    .description(
+      "Start a blind review round (uses trusted verifierTemplates when --template is given)",
+    )
     .option("--isolation <mode>", "snapshot | inplace", "snapshot")
+    .option("--template <name>", "Verifier template name from trusted .belay/config.json")
+    .option("--seat-key <key>", "Seat key when starting via --template", "seat-1")
     .option("--repo <path>", "Repository path")
     .option("--json", "Emit JSON output")
-    .action(async (opts: { isolation?: string; repo?: string; json?: boolean }) => {
-      const isolationMode = ReviewIsolationModeSchema.parse(opts.isolation ?? "snapshot");
-      const ctx = await resolveRepoContext(opts.repo);
-      const opened = await openStoresLazy(ctx.dbPath);
-      try {
-        const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
-        if (!session) {
-          throw new CliError("NO_SESSION", "run `belay init` first.");
+    .action(
+      async (opts: {
+        isolation?: string;
+        template?: string;
+        seatKey?: string;
+        repo?: string;
+        json?: boolean;
+      }) => {
+        const isolationMode = ReviewIsolationModeSchema.parse(opts.isolation ?? "snapshot");
+        const ctx = await resolveRepoContext(opts.repo);
+        const opened = await openStoresLazy(ctx.dbPath);
+        try {
+          const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
+          if (!session) {
+            throw new CliError("NO_SESSION", "run `belay init` first.");
+          }
+          const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+          let verifier: ReturnType<typeof createSubprocessVerifier> | undefined;
+          let seats: {
+            readonly seatKey: string;
+            readonly providerId: string;
+            readonly model: string;
+          }[] = [];
+          if (opts.template !== undefined) {
+            const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
+            if (
+              ctx.isGitRepo &&
+              (await isBelayConfigDirty(ctx.repoPath, session.baseSha ?? headSha))
+            ) {
+              throw new BelayServiceError(
+                "PROTECTED_CONFIG_DIRTY",
+                ".belay/config.json is untracked, ignored, symlinked, or modified since baseSha",
+              );
+            }
+            const config = loadBelayConfig(ctx.repoPath);
+            const templates = config.verifierTemplates;
+            const template =
+              templates !== undefined && Object.hasOwn(templates, opts.template)
+                ? templates[opts.template]
+                : undefined;
+            if (template === undefined) {
+              throw new CliError(
+                "TEMPLATE_NOT_FOUND",
+                `Verifier template "${opts.template}" is not configured in .belay/config.json#verifierTemplates`,
+              );
+            }
+            verifier = createSubprocessVerifier({ templateName: opts.template, template });
+            seats = [
+              {
+                seatKey: opts.seatKey?.trim() || "seat-1",
+                providerId: "subprocess",
+                model: opts.template,
+              },
+            ];
+          }
+          const service = createReviewService({
+            stores: opened.stores,
+            hostRouter: createLocalHostRouter(host),
+            clock: createLocalClock(),
+            hash: createLocalHash(),
+            ...(verifier !== undefined ? { verifier } : {}),
+          });
+          let cleanupSignals: (() => void) | undefined;
+          if (verifier !== undefined) {
+            const activeVerifier = verifier;
+            let stopping = false;
+            const handleSignal = (sig: NodeJS.Signals): void => {
+              if (stopping) return;
+              stopping = true;
+              void activeVerifier.stopAll().finally(() => {
+                cleanupSignals?.();
+                process.exit(sig === "SIGINT" ? 130 : 143);
+              });
+            };
+            const onSigint = () => handleSignal("SIGINT");
+            const onSigterm = () => handleSignal("SIGTERM");
+            cleanupSignals = () => {
+              process.off("SIGINT", onSigint);
+              process.off("SIGTERM", onSigterm);
+            };
+            process.on("SIGINT", onSigint);
+            process.on("SIGTERM", onSigterm);
+          }
+          let res: Awaited<ReturnType<typeof service.start>>;
+          try {
+            res = await service.start({
+              sessionId: session.sessionId,
+              repoPath: ctx.repoPath,
+              seats,
+              isolationMode,
+            });
+          } catch (err) {
+            cleanupSignals?.();
+            if (verifier !== undefined) {
+              await verifier.stopAll().catch(() => undefined);
+            }
+            throw err;
+          }
+          if (verifier !== undefined && cleanupSignals !== undefined) {
+            const drop = cleanupSignals;
+            void verifier.waitAll().finally(drop);
+          }
+          if (opts.json) {
+            console.log(JSON.stringify(res, null, 2));
+            return;
+          }
+          console.log(`review: ${res.round.roundId} status=${res.round.status}`);
+        } finally {
+          opened.close();
         }
-        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-        const service = createReviewService({
-          stores: opened.stores,
-          hostRouter: createLocalHostRouter(host),
-          clock: createLocalClock(),
-          hash: createLocalHash(),
-        });
-        const res = await service.start({
-          sessionId: session.sessionId,
-          repoPath: ctx.repoPath,
-          seats: [],
-          isolationMode,
-        });
-        if (opts.json) {
-          console.log(JSON.stringify(res, null, 2));
-          return;
-        }
-        console.log(`review: ${res.round.roundId} status=${res.round.status}`);
-      } finally {
-        opened.close();
-      }
-    });
+      },
+    );
 
   review
     .command("status")

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
 import type { BelayLedger } from "../../core/index.ts";
@@ -12,6 +13,7 @@ import {
   hashCanonicalJson,
   isInsideRoot,
   readHeadSha,
+  resolveMainRepositoryRoot,
   verifyReceiptSignature,
 } from "../../host/index.ts";
 import { assessExternalReceipt } from "../../kernel/index.ts";
@@ -37,6 +39,11 @@ export interface RunRegisteredProducerAcceptInput {
   readonly scenarioId: string;
   readonly producerId: string;
   readonly artifactPath?: string;
+  readonly canonicalRepoRoot?: string;
+  readonly dbPath?: string;
+  readonly ownerPid?: number;
+  readonly deferPassPromotion?: boolean;
+  readonly cancelSignal?: AbortSignal;
 }
 
 export interface RunRegisteredProducerAcceptResult {
@@ -96,184 +103,234 @@ export async function runRegisteredProducerAccept(
     });
   };
 
-  const headSha = input.isGitRepo ? await readHeadSha(input.repoPath) : null;
-  if (
-    input.isGitRepo &&
-    (await isBelayConfigDirty(input.repoPath, input.sessionBaseSha ?? headSha))
-  ) {
-    markVerdict("BLOCKED");
-    throw new AcceptError(
-      "PROTECTED_CONFIG_DIRTY",
-      ".belay/config.json is untracked, ignored, symlinked, or modified since baseSha",
-    );
+  let leaseDbPath = input.dbPath;
+  let leaseCanonicalRoot = input.canonicalRepoRoot;
+  if ((leaseDbPath === undefined || leaseCanonicalRoot === undefined) && input.isGitRepo) {
+    const main = await resolveMainRepositoryRoot(input.repoPath);
+    leaseDbPath ??= main.dbPath;
+    leaseCanonicalRoot ??=
+      path.basename(main.commonGitDir) === ".git"
+        ? path.dirname(main.commonGitDir)
+        : realpathSync(main.commonGitDir);
   }
 
-  const config = loadBelayConfig(input.repoPath);
-  const producer = Object.hasOwn(config.producers, input.producerId)
-    ? config.producers[input.producerId]
-    : undefined;
-  const cmdBin = producer?.command[0];
-  if (!producer || !cmdBin) {
-    throw new AcceptError(
-      "PRODUCER_NOT_REGISTERED",
-      `Producer '${input.producerId}' is not registered in .belay/config.json`,
-    );
-  }
-  const producerCwd = producer.cwd ? path.resolve(input.repoPath, producer.cwd) : input.repoPath;
-  if (!isInsideRoot(input.repoPath, producerCwd)) {
-    throw new AcceptError("INVALID_PRODUCER_CWD", "Producer cwd escapes repository root");
-  }
-
-  if (input.artifactPath !== undefined && producer.artifactPath !== undefined) {
-    throw new AcceptError(
-      "ARTIFACT_OVERRIDE_FORBIDDEN",
-      "Cannot override producer-configured artifactPath via --artifact",
-    );
-  }
-
-  const rawArtifact = producer.artifactPath ?? input.artifactPath;
-  const rawReport = producer.reportPath;
-  const excludeIgnoredPaths: string[] = [];
-  let absArtifact: string | undefined;
-  if (rawArtifact !== undefined) {
-    const checked = await assertNotTrackedAndCheckIgnored(
-      input.repoPath,
-      rawArtifact,
-      producer.artifactPath !== undefined ? "producer.artifactPath" : "--artifact",
-    );
-    absArtifact = checked.absPath;
-    if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
-  }
-  let absReport: string | undefined;
-  if (rawReport !== undefined) {
-    const checked = await assertNotTrackedAndCheckIgnored(
-      input.repoPath,
-      rawReport,
-      "producer.reportPath",
-    );
-    absReport = checked.absPath;
-    if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
-  }
-
-  const preFp = await captureArtifactFingerprint(input.repoPath, { excludeIgnoredPaths });
-  if (preFp.headSha === null) {
-    throw new AcceptError(
-      "UNBORN_HEAD",
-      "Cannot record acceptance receipt on an unborn repository",
-    );
-  }
-
-  const started = Date.now();
-  const producerEnv: NodeJS.ProcessEnv = { ...process.env };
-  delete producerEnv.BELAY_SEAT_TOKEN;
-  delete producerEnv.BELAY_SEAT_TOKEN_FILE;
-  const execResult = await execa(cmdBin, producer.command.slice(1), {
-    cwd: producerCwd,
-    env: producerEnv,
-    extendEnv: false,
-    shell: false,
-    reject: false,
-    timeout: (producer.timeoutSec ?? 120) * 1000,
-  });
-  const durationMs = Math.max(0, Date.now() - started);
-  if (execResult.timedOut) {
-    markVerdict("BLOCKED");
-    throw new AcceptError("PRODUCER_TIMEOUT", `Producer '${input.producerId}' timed out`);
-  }
-
-  const postFp = await captureArtifactFingerprint(input.repoPath, { excludeIgnoredPaths });
-  const preDigest = hashArtifactFingerprint(preFp);
-  const postDigest = hashArtifactFingerprint(postFp);
-  if (preDigest !== postDigest) {
-    markVerdict("BLOCKED");
-    throw new AcceptError(
-      "TREE_DRIFTED_DURING_RUN",
-      "Repository files mutated while producer was executing",
-    );
-  }
-
-  const exitCode = execResult.exitCode ?? 1;
-  const stdout = typeof execResult.stdout === "string" ? execResult.stdout : "";
-  let report: AcceptReport;
-  try {
-    report = parseAcceptReport(absReport, stdout);
-  } catch (err) {
-    if (exitCode !== 0) {
-      markVerdict("FAIL");
-      return {
-        assessment: {
-          verdict: "FAIL",
-          reasons: ["PRODUCER_EXIT_NONZERO", "MALFORMED_ACCEPT_OUTPUT"],
-        },
-        exitCode,
-        malformedOutput: true,
-      };
+  const execute = async (): Promise<RunRegisteredProducerAcceptResult> => {
+    const headSha = input.isGitRepo ? await readHeadSha(input.repoPath) : null;
+    if (
+      input.isGitRepo &&
+      (await isBelayConfigDirty(input.repoPath, input.sessionBaseSha ?? headSha))
+    ) {
+      markVerdict("BLOCKED");
+      throw new AcceptError(
+        "PROTECTED_CONFIG_DIRTY",
+        ".belay/config.json is untracked, ignored, symlinked, or modified since baseSha",
+      );
     }
-    markVerdict("BLOCKED");
-    throw err;
-  }
 
-  let artifactDigest: string;
-  if (absArtifact !== undefined) {
-    try {
-      artifactDigest = hashRegularFileNoFollow(absArtifact, "ARTIFACT_MISSING", "Artifact file", [
+    const config = loadBelayConfig(input.repoPath);
+    const producer = Object.hasOwn(config.producers, input.producerId)
+      ? config.producers[input.producerId]
+      : undefined;
+    const cmdBin = producer?.command[0];
+    if (!producer || !cmdBin) {
+      throw new AcceptError(
+        "PRODUCER_NOT_REGISTERED",
+        `Producer '${input.producerId}' is not registered in .belay/config.json`,
+      );
+    }
+    const producerCwd = producer.cwd ? path.resolve(input.repoPath, producer.cwd) : input.repoPath;
+    if (!isInsideRoot(input.repoPath, producerCwd)) {
+      throw new AcceptError("INVALID_PRODUCER_CWD", "Producer cwd escapes repository root");
+    }
+
+    if (input.artifactPath !== undefined && producer.artifactPath !== undefined) {
+      throw new AcceptError(
+        "ARTIFACT_OVERRIDE_FORBIDDEN",
+        "Cannot override producer-configured artifactPath via --artifact",
+      );
+    }
+
+    const rawArtifact = producer.artifactPath ?? input.artifactPath;
+    const rawReport = producer.reportPath;
+    const excludeIgnoredPaths: string[] = [];
+    let absArtifact: string | undefined;
+    if (rawArtifact !== undefined) {
+      const checked = await assertNotTrackedAndCheckIgnored(
         input.repoPath,
-      ]);
+        rawArtifact,
+        producer.artifactPath !== undefined ? "producer.artifactPath" : "--artifact",
+      );
+      absArtifact = checked.absPath;
+      if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
+    }
+    let absReport: string | undefined;
+    if (rawReport !== undefined) {
+      const checked = await assertNotTrackedAndCheckIgnored(
+        input.repoPath,
+        rawReport,
+        "producer.reportPath",
+      );
+      absReport = checked.absPath;
+      if (checked.ignoredRel !== null) excludeIgnoredPaths.push(checked.ignoredRel);
+    }
+
+    const preFp = await captureArtifactFingerprint(input.repoPath, { excludeIgnoredPaths });
+    if (preFp.headSha === null) {
+      throw new AcceptError(
+        "UNBORN_HEAD",
+        "Cannot record acceptance receipt on an unborn repository",
+      );
+    }
+    if (input.cancelSignal?.aborted) {
+      throw new AcceptError("PRODUCER_CANCELED", `Producer '${input.producerId}' canceled`);
+    }
+
+    const started = Date.now();
+    const producerEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete producerEnv.BELAY_SEAT_TOKEN;
+    delete producerEnv.BELAY_SEAT_TOKEN_FILE;
+    delete producerEnv.BELAY_LEASE_TOKEN_FILE;
+    const execResult = await execa(cmdBin, producer.command.slice(1), {
+      cwd: producerCwd,
+      env: producerEnv,
+      extendEnv: false,
+      shell: false,
+      reject: false,
+      timeout: (producer.timeoutSec ?? 120) * 1000,
+      ...(input.cancelSignal !== undefined ? { cancelSignal: input.cancelSignal } : {}),
+    });
+    const durationMs = Math.max(0, Date.now() - started);
+    if (execResult.isCanceled || input.cancelSignal?.aborted) {
+      throw new AcceptError("PRODUCER_CANCELED", `Producer '${input.producerId}' canceled`);
+    }
+    if (execResult.timedOut) {
+      markVerdict("BLOCKED");
+      throw new AcceptError("PRODUCER_TIMEOUT", `Producer '${input.producerId}' timed out`);
+    }
+
+    const postFp = await captureArtifactFingerprint(input.repoPath, { excludeIgnoredPaths });
+    const preDigest = hashArtifactFingerprint(preFp);
+    const postDigest = hashArtifactFingerprint(postFp);
+    if (preDigest !== postDigest) {
+      markVerdict("BLOCKED");
+      throw new AcceptError(
+        "TREE_DRIFTED_DURING_RUN",
+        "Repository files mutated while producer was executing",
+      );
+    }
+
+    const exitCode = execResult.exitCode ?? 1;
+    const stdout = typeof execResult.stdout === "string" ? execResult.stdout : "";
+    let report: AcceptReport;
+    try {
+      report = parseAcceptReport(absReport, stdout);
     } catch (err) {
+      if (exitCode !== 0) {
+        markVerdict("FAIL");
+        return {
+          assessment: {
+            verdict: "FAIL",
+            reasons: ["PRODUCER_EXIT_NONZERO", "MALFORMED_ACCEPT_OUTPUT"],
+          },
+          exitCode,
+          malformedOutput: true,
+        };
+      }
       markVerdict("BLOCKED");
       throw err;
     }
-  } else {
-    artifactDigest = hashCanonicalJson(report);
-  }
 
-  const checks = exitCode === 0 ? report.checks : { ...report.checks, producer_exit_zero: false };
-  const receipt = ExternalEvidenceReceiptSchema.parse({
-    scenarioId: scenario.scenarioId,
-    producer: input.producerId,
-    candidateSha: preFp.headSha,
-    treeFingerprintDigest: preDigest,
-    artifactDigest,
-    controlPassed: report.controlPassed,
-    checks,
-    durationMs,
-    ...(absReport !== undefined ? { logPath: absReport } : {}),
-  });
-  const assessment = assessExternalReceipt(receipt, {
-    scenarioId: scenario.scenarioId,
-    expectedProducer: scenario.expectedProducer,
-    candidateSha: preFp.headSha,
-    treeFingerprintDigest: preDigest,
-    artifactDigest,
-    requiredChecks: scenario.requiredChecks,
-    trustVerified: true,
-  });
-  const finalVerdict =
-    exitCode !== 0 && assessment.verdict !== "PASS" ? "FAIL" : assessment.verdict;
-  const finalAssessment =
-    finalVerdict === assessment.verdict
-      ? assessment
-      : {
-          verdict: finalVerdict,
-          reasons: ["PRODUCER_EXIT_NONZERO", ...assessment.reasons],
-        };
-  const receiptDigest = hashCanonicalJson(receipt);
-  input.ledger.recordReceiptAndVerdict({
-    sessionId: input.sessionId,
-    scenarioId: scenario.scenarioId,
-    receiptDigest,
-    receipt,
-    verdict: finalVerdict,
-    nowMs: createLocalClock().nowMs(),
-  });
+    let artifactDigest: string;
+    if (absArtifact !== undefined) {
+      try {
+        artifactDigest = hashRegularFileNoFollow(absArtifact, "ARTIFACT_MISSING", "Artifact file", [
+          input.repoPath,
+        ]);
+      } catch (err) {
+        markVerdict("BLOCKED");
+        throw err;
+      }
+    } else {
+      artifactDigest = hashCanonicalJson(report);
+    }
 
-  return {
-    receiptDigest,
-    receipt,
-    assessment: finalAssessment,
-    exitCode,
-    malformedOutput: false,
+    const checks = exitCode === 0 ? report.checks : { ...report.checks, producer_exit_zero: false };
+    const receipt = ExternalEvidenceReceiptSchema.parse({
+      scenarioId: scenario.scenarioId,
+      producer: input.producerId,
+      candidateSha: preFp.headSha,
+      treeFingerprintDigest: preDigest,
+      artifactDigest,
+      controlPassed: report.controlPassed,
+      checks,
+      durationMs,
+      ...(absReport !== undefined ? { logPath: absReport } : {}),
+    });
+    const assessment = assessExternalReceipt(receipt, {
+      scenarioId: scenario.scenarioId,
+      expectedProducer: scenario.expectedProducer,
+      candidateSha: preFp.headSha,
+      treeFingerprintDigest: preDigest,
+      artifactDigest,
+      requiredChecks: scenario.requiredChecks,
+      trustVerified: true,
+    });
+    const finalVerdict =
+      exitCode !== 0 && assessment.verdict !== "PASS" ? "FAIL" : assessment.verdict;
+    const finalAssessment =
+      finalVerdict === assessment.verdict
+        ? assessment
+        : {
+            verdict: finalVerdict,
+            reasons: ["PRODUCER_EXIT_NONZERO", ...assessment.reasons],
+          };
+    const receiptDigest = hashCanonicalJson(receipt);
+    if (!(input.deferPassPromotion === true && finalVerdict === "PASS")) {
+      input.ledger.recordReceiptAndVerdict({
+        sessionId: input.sessionId,
+        scenarioId: scenario.scenarioId,
+        receiptDigest,
+        receipt,
+        verdict: finalVerdict,
+        nowMs: createLocalClock().nowMs(),
+      });
+    }
+
+    return {
+      receiptDigest,
+      receipt,
+      assessment: finalAssessment,
+      exitCode,
+      malformedOutput: false,
+    };
   };
+
+  if (leaseDbPath !== undefined && leaseCanonicalRoot !== undefined) {
+    const { withScopedRepoLease } = await import("./lease.ts");
+    try {
+      return await withScopedRepoLease(
+        {
+          canonicalRepoRoot: leaseCanonicalRoot,
+          dbPath: leaseDbPath,
+          sessionId: input.sessionId,
+          ownerPid: input.ownerPid ?? process.pid,
+          repoPath: input.repoPath,
+          allowDelegation: true,
+        },
+        execute,
+      );
+    } catch (err) {
+      if (err instanceof AcceptError) {
+        throw err;
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.startsWith("SESSION_LEASE_HELD")) {
+        throw new AcceptError("SESSION_LEASE_HELD", rawMsg.replace(/^SESSION_LEASE_HELD:\s*/u, ""));
+      }
+      throw err;
+    }
+  }
+  return execute();
 }
 
 /**

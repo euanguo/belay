@@ -1,5 +1,6 @@
 import type { SqlDatabaseLike } from "../ports/index.ts";
 import { createBelayLedger } from "./ledger/store.ts";
+import { createLoopStore } from "./ledger/store-loop.ts";
 import { createReviewStore } from "./ledger/store-review.ts";
 import { createWorkspaceStore } from "./ledger/store-workspace.ts";
 import type { BelayStores } from "./services/context.ts";
@@ -23,6 +24,12 @@ export {
   type StoredEventRecord,
   type StoredReceiptRecord,
 } from "./ledger/store.ts";
+export {
+  createLoopStore,
+  type LoopStore,
+  type StoredLoopStateRow,
+  type StoredRepoLeaseRow,
+} from "./ledger/store-loop.ts";
 export {
   type ConsumeSeatNonceInput,
   createReviewStore,
@@ -92,10 +99,12 @@ export function createBelayStores(db: SqlDatabaseLike): BelayStores {
   const ledger = createBelayLedger(db);
   const review = createReviewStore(db);
   const workspace = createWorkspaceStore(db);
+  const loop = createLoopStore(db);
   return {
     ledger,
     review,
     workspace,
+    loop,
     init: () => ledger.init(),
   };
 }

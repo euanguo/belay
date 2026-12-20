@@ -143,65 +143,80 @@ export function registerDebtCommands(program: Command): void {
           if (!session) {
             throw new CliError("NO_SESSION", "run `belay init` first.");
           }
-          const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
-          const trustedBaseRef = session.baseSha ?? headSha;
-          const config =
-            ctx.isGitRepo && (await isBelayConfigDirty(ctx.repoPath, trustedBaseRef))
-              ? await loadBelayConfigFromRef(ctx.repoPath, trustedBaseRef)
-              : loadBelayConfig(ctx.repoPath);
-          const trimmedScope = opts.scope.trim();
-          const kind = DebtKindSchema.parse(opts.kind);
-          const fallbackSeverity = opts.severity
-            ? FindingSeveritySchema.parse(opts.severity)
-            : undefined;
-          const liveFindings = ctx.isGitRepo
-            ? (
-                await evaluateAntiGoodhart({
-                  repoPath: ctx.repoPath,
-                  ...(session.baseSha !== null ? { baseRef: session.baseSha } : {}),
-                  config,
-                })
-              ).findings
-            : [];
-          const derived = deriveDebtPolicyFromFindings({
-            scopeRef: trimmedScope,
-            findings: liveFindings,
-            ...(fallbackSeverity !== undefined ? { fallbackSeverity } : {}),
-            ...(opts.rule !== undefined ? { fallbackRule: opts.rule.trim() } : {}),
-          });
-          const active = openDebtsForBranch(
-            opened.ledger.listDebts({
-              repoPath: ctx.canonicalRepoRoot,
-              targetBranch: session.targetBranch,
-            }),
-            ctx.canonicalRepoRoot,
-            session.targetBranch,
+          const { withScopedRepoLease } = await import("../../adapters/local/lease.ts");
+          await withScopedRepoLease(
+            {
+              canonicalRepoRoot: ctx.canonicalRepoRoot,
+              dbPath: ctx.dbPath,
+              sessionId: session.sessionId,
+              ownerPid: process.pid,
+              allowDelegation: false,
+            },
+            async () => {
+              const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
+              const trustedBaseRef = session.baseSha ?? headSha;
+              const config =
+                ctx.isGitRepo && (await isBelayConfigDirty(ctx.repoPath, trustedBaseRef))
+                  ? await loadBelayConfigFromRef(ctx.repoPath, trustedBaseRef)
+                  : loadBelayConfig(ctx.repoPath);
+              const trimmedScope = opts.scope.trim();
+              const kind = DebtKindSchema.parse(opts.kind);
+              const fallbackSeverity = opts.severity
+                ? FindingSeveritySchema.parse(opts.severity)
+                : undefined;
+              const liveFindings = ctx.isGitRepo
+                ? (
+                    await evaluateAntiGoodhart({
+                      repoPath: ctx.repoPath,
+                      ...(session.baseSha !== null ? { baseRef: session.baseSha } : {}),
+                      config,
+                    })
+                  ).findings
+                : [];
+              const derived = deriveDebtPolicyFromFindings({
+                scopeRef: trimmedScope,
+                findings: liveFindings,
+                ...(fallbackSeverity !== undefined ? { fallbackSeverity } : {}),
+                ...(opts.rule !== undefined ? { fallbackRule: opts.rule.trim() } : {}),
+              });
+              const active = openDebtsForBranch(
+                opened.ledger.listDebts({
+                  repoPath: ctx.canonicalRepoRoot,
+                  targetBranch: session.targetBranch,
+                }),
+                ctx.canonicalRepoRoot,
+                session.targetBranch,
+              );
+              const check = assertDeferrable({
+                ...(derived.severity !== undefined ? { severity: derived.severity } : {}),
+                ...(derived.violationRule !== undefined
+                  ? { violationRule: derived.violationRule }
+                  : {}),
+                activeDebtCountOnBranch: active.length,
+                maxDeferredDebtPerBranch: config.maxDeferredDebtPerBranch,
+              });
+              if (!check.allowed) {
+                throw new CliError(
+                  check.code ?? "NOT_DEFERRABLE",
+                  check.reason ?? "cannot defer debt",
+                );
+              }
+              const debtId = createLocalHash().randomId("dbt");
+              opened.ledger.putDebt({
+                debtId,
+                repoPath: ctx.canonicalRepoRoot,
+                targetBranch: session.targetBranch,
+                originSessionId: session.sessionId,
+                kind,
+                scopeRef: trimmedScope,
+                reason: opts.reason,
+                createdAt: createLocalClock().nowMs(),
+                resolvedBy: null,
+                resolvedAt: null,
+              });
+              console.log(`debt: ${debtId} [${kind}] branch=${session.targetBranch}`);
+            },
           );
-          const check = assertDeferrable({
-            ...(derived.severity !== undefined ? { severity: derived.severity } : {}),
-            ...(derived.violationRule !== undefined
-              ? { violationRule: derived.violationRule }
-              : {}),
-            activeDebtCountOnBranch: active.length,
-            maxDeferredDebtPerBranch: config.maxDeferredDebtPerBranch,
-          });
-          if (!check.allowed) {
-            throw new CliError(check.code ?? "NOT_DEFERRABLE", check.reason ?? "cannot defer debt");
-          }
-          const debtId = createLocalHash().randomId("dbt");
-          opened.ledger.putDebt({
-            debtId,
-            repoPath: ctx.canonicalRepoRoot,
-            targetBranch: session.targetBranch,
-            originSessionId: session.sessionId,
-            kind,
-            scopeRef: trimmedScope,
-            reason: opts.reason,
-            createdAt: createLocalClock().nowMs(),
-            resolvedBy: null,
-            resolvedAt: null,
-          });
-          console.log(`debt: ${debtId} [${kind}] branch=${session.targetBranch}`);
         } finally {
           opened.close();
         }
@@ -260,89 +275,104 @@ export function registerDebtCommands(program: Command): void {
       const ctx = await resolveRepoContext(opts.repo);
       const opened = await openLedgerLazy(ctx.dbPath);
       try {
+        const latestSession = opened.ledger.getLatestSession(ctx.canonicalRepoRoot);
         const record = opened.ledger.getDebtById(opts.id);
         if (!record || record.resolvedAt !== null || record.repoPath !== ctx.canonicalRepoRoot) {
           throw new CliError("DEBT_NOT_OPEN", `${opts.id} not found or already resolved.`);
         }
-        const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
-        if (headSha === null) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            "Cannot verify receipt against an unborn HEAD.",
-          );
-        }
-        const fpDigest = hashArtifactFingerprint(await captureArtifactFingerprint(ctx.repoPath));
-        const receipt = opened.ledger.getReceiptByDigest(evidenceRef);
-        if (!receipt) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Receipt '${evidenceRef}' does not exist in ledger.`,
-          );
-        }
-        const receiptSession = opened.ledger.getSessionById(receipt.sessionId);
-        if (!receiptSession || receiptSession.repoPath !== ctx.canonicalRepoRoot) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            "Receipt does not belong to this repository.",
-          );
-        }
-        if (receiptSession.targetBranch !== record.targetBranch) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Receipt session branch '${receiptSession.targetBranch}' does not match debt branch '${record.targetBranch}'.`,
-          );
-        }
-        if (ctx.branch !== record.targetBranch) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Current branch '${ctx.branch}' does not match debt branch '${record.targetBranch}'.`,
-          );
-        }
-        if (receipt.verdict !== "PASS" || receipt.controlPassed !== true) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Receipt verdict is ${receipt.verdict} (controlPassed=${receipt.controlPassed}); PASS required.`,
-          );
-        }
-        if (receipt.candidateSha.toLowerCase() !== headSha.toLowerCase()) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Receipt candidateSha ${receipt.candidateSha.slice(0, 12)} does not match HEAD ${headSha.slice(0, 12)}.`,
-          );
-        }
-        if (receipt.treeFingerprintDigest.toLowerCase() !== fpDigest.toLowerCase()) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            "Receipt treeFingerprintDigest does not match current working tree fingerprint.",
-          );
-        }
-        if (record.kind === "deferred_review") {
-          throw new CliError(
-            "AUTHORITY_REQUIRED",
-            "Resolving deferred_review debt requires a passed review round; scenario receipts cannot close review debt.",
-          );
-        }
-        if (record.kind === "deferred_gate") {
-          throw new CliError(
-            "AUTHORITY_REQUIRED",
-            "Resolving deferred_gate debt requires matching gate ledger evidence; scenario receipts cannot close gate debt.",
-          );
-        }
-        if (receipt.scenarioId !== record.scopeRef) {
-          throw new CliError(
-            "EVIDENCE_VERIFICATION_FAILED",
-            `Receipt scenario '${receipt.scenarioId}' does not match debt scope '${record.scopeRef}'.`,
-          );
-        }
-        const updated = opened.ledger.resolveDebt(
-          record.debtId,
-          receipt.receiptDigest,
-          createLocalClock().nowMs(),
+        const { withScopedRepoLease } = await import("../../adapters/local/lease.ts");
+        await withScopedRepoLease(
+          {
+            canonicalRepoRoot: ctx.canonicalRepoRoot,
+            dbPath: ctx.dbPath,
+            sessionId: latestSession?.sessionId ?? record.originSessionId,
+            ownerPid: process.pid,
+            allowDelegation: false,
+          },
+          async () => {
+            const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
+            if (headSha === null) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                "Cannot verify receipt against an unborn HEAD.",
+              );
+            }
+            const fpDigest = hashArtifactFingerprint(
+              await captureArtifactFingerprint(ctx.repoPath),
+            );
+            const receipt = opened.ledger.getReceiptByDigest(evidenceRef);
+            if (!receipt) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Receipt '${evidenceRef}' does not exist in ledger.`,
+              );
+            }
+            const receiptSession = opened.ledger.getSessionById(receipt.sessionId);
+            if (!receiptSession || receiptSession.repoPath !== ctx.canonicalRepoRoot) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                "Receipt does not belong to this repository.",
+              );
+            }
+            if (receiptSession.targetBranch !== record.targetBranch) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Receipt session branch '${receiptSession.targetBranch}' does not match debt branch '${record.targetBranch}'.`,
+              );
+            }
+            if (ctx.branch !== record.targetBranch) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Current branch '${ctx.branch}' does not match debt branch '${record.targetBranch}'.`,
+              );
+            }
+            if (receipt.verdict !== "PASS" || receipt.controlPassed !== true) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Receipt verdict is ${receipt.verdict} (controlPassed=${receipt.controlPassed}); PASS required.`,
+              );
+            }
+            if (receipt.candidateSha.toLowerCase() !== headSha.toLowerCase()) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Receipt candidateSha ${receipt.candidateSha.slice(0, 12)} does not match HEAD ${headSha.slice(0, 12)}.`,
+              );
+            }
+            if (receipt.treeFingerprintDigest.toLowerCase() !== fpDigest.toLowerCase()) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                "Receipt treeFingerprintDigest does not match current working tree fingerprint.",
+              );
+            }
+            if (record.kind === "deferred_review") {
+              throw new CliError(
+                "AUTHORITY_REQUIRED",
+                "Resolving deferred_review debt requires a passed review round; scenario receipts cannot close review debt.",
+              );
+            }
+            if (record.kind === "deferred_gate") {
+              throw new CliError(
+                "AUTHORITY_REQUIRED",
+                "Resolving deferred_gate debt requires matching gate ledger evidence; scenario receipts cannot close gate debt.",
+              );
+            }
+            if (receipt.scenarioId !== record.scopeRef) {
+              throw new CliError(
+                "EVIDENCE_VERIFICATION_FAILED",
+                `Receipt scenario '${receipt.scenarioId}' does not match debt scope '${record.scopeRef}'.`,
+              );
+            }
+            const updated = opened.ledger.resolveDebt(
+              record.debtId,
+              receipt.receiptDigest,
+              createLocalClock().nowMs(),
+            );
+            if (!updated) {
+              throw new CliError("DEBT_NOT_OPEN", `${opts.id} could not be resolved.`);
+            }
+            console.log(`debt resolved: ${record.debtId} evidence=${receipt.receiptDigest}`);
+          },
         );
-        if (!updated) {
-          throw new CliError("DEBT_NOT_OPEN", `${opts.id} could not be resolved.`);
-        }
-        console.log(`debt resolved: ${record.debtId} evidence=${receipt.receiptDigest}`);
       } finally {
         opened.close();
       }

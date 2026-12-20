@@ -5,6 +5,21 @@ import { createLocalClock, createLocalHash } from "../../adapters/local/runtime.
 import { createWorkspaceService } from "../../core/index.ts";
 import { CliError, openStoresLazy, resolveRepoContext } from "../shared.ts";
 
+/** Lazily imports `lease.ts` so non-DB CLI commands never load `node:sqlite`. */
+async function withLazyRepoLease<T>(
+  input: {
+    readonly canonicalRepoRoot: string;
+    readonly dbPath: string;
+    readonly sessionId: string;
+    readonly repoPath?: string;
+    readonly allowDelegation: boolean;
+  },
+  fn: () => Promise<T>,
+): Promise<T> {
+  const { withScopedRepoLease } = await import("../../adapters/local/lease.ts");
+  return withScopedRepoLease({ ...input, ownerPid: process.pid }, fn);
+}
+
 export function registerWorkspaceCommands(program: Command): void {
   const ws = program
     .command("workspace")
@@ -21,18 +36,29 @@ export function registerWorkspaceCommands(program: Command): void {
       try {
         const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
         if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-        const service = createWorkspaceService({
-          stores: opened.stores,
-          hostRouter: createLocalHostRouter(host),
-          clock: createLocalClock(),
-          hash: createLocalHash(),
-        });
-        const cp = await service.checkpoint({
-          sessionId: session.sessionId,
-          repoPath: ctx.repoPath,
-          ...(opts.label !== undefined ? { label: opts.label } : {}),
-        });
+        const cp = await withLazyRepoLease(
+          {
+            canonicalRepoRoot: ctx.canonicalRepoRoot,
+            dbPath: ctx.dbPath,
+            sessionId: session.sessionId,
+            repoPath: ctx.repoPath,
+            allowDelegation: true,
+          },
+          async () => {
+            const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+            const service = createWorkspaceService({
+              stores: opened.stores,
+              hostRouter: createLocalHostRouter(host),
+              clock: createLocalClock(),
+              hash: createLocalHash(),
+            });
+            return service.checkpoint({
+              sessionId: session.sessionId,
+              repoPath: ctx.repoPath,
+              ...(opts.label !== undefined ? { label: opts.label } : {}),
+            });
+          },
+        );
         if (opts.json) {
           console.log(JSON.stringify(cp, null, 2));
           return;
@@ -54,18 +80,29 @@ export function registerWorkspaceCommands(program: Command): void {
       try {
         const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
         if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-        const service = createWorkspaceService({
-          stores: opened.stores,
-          hostRouter: createLocalHostRouter(host),
-          clock: createLocalClock(),
-          hash: createLocalHash(),
-        });
-        const res = await service.rollback({
-          sessionId: session.sessionId,
-          repoPath: ctx.repoPath,
-          ...(opts.sha !== undefined ? { targetSha: opts.sha } : {}),
-        });
+        const res = await withLazyRepoLease(
+          {
+            canonicalRepoRoot: ctx.canonicalRepoRoot,
+            dbPath: ctx.dbPath,
+            sessionId: session.sessionId,
+            repoPath: ctx.repoPath,
+            allowDelegation: true,
+          },
+          async () => {
+            const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+            const service = createWorkspaceService({
+              stores: opened.stores,
+              hostRouter: createLocalHostRouter(host),
+              clock: createLocalClock(),
+              hash: createLocalHash(),
+            });
+            return service.rollback({
+              sessionId: session.sessionId,
+              repoPath: ctx.repoPath,
+              ...(opts.sha !== undefined ? { targetSha: opts.sha } : {}),
+            });
+          },
+        );
         if (opts.json) {
           console.log(JSON.stringify(res, null, 2));
           return;
@@ -96,26 +133,37 @@ export function registerWorkspaceCommands(program: Command): void {
         try {
           const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
           if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-          const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-          const service = createWorkspaceService({
-            stores: opened.stores,
-            hostRouter: createLocalHostRouter(host),
-            clock: createLocalClock(),
-            hash: createLocalHash(),
-          });
-          const paths = opts.paths
-            ? opts.paths
-                .split(",")
-                .map((p) => p.trim())
-                .filter(Boolean)
-            : undefined;
-          const res = await service.commit({
-            sessionId: session.sessionId,
-            repoPath: ctx.repoPath,
-            message: opts.message,
-            ...(paths !== undefined ? { paths } : {}),
-            ...(opts.expectedHead !== undefined ? { expectedHeadSha: opts.expectedHead } : {}),
-          });
+          const res = await withLazyRepoLease(
+            {
+              canonicalRepoRoot: ctx.canonicalRepoRoot,
+              dbPath: ctx.dbPath,
+              sessionId: session.sessionId,
+              repoPath: ctx.repoPath,
+              allowDelegation: true,
+            },
+            async () => {
+              const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+              const service = createWorkspaceService({
+                stores: opened.stores,
+                hostRouter: createLocalHostRouter(host),
+                clock: createLocalClock(),
+                hash: createLocalHash(),
+              });
+              const paths = opts.paths
+                ? opts.paths
+                    .split(",")
+                    .map((p) => p.trim())
+                    .filter(Boolean)
+                : undefined;
+              return service.commit({
+                sessionId: session.sessionId,
+                repoPath: ctx.repoPath,
+                message: opts.message,
+                ...(paths !== undefined ? { paths } : {}),
+                ...(opts.expectedHead !== undefined ? { expectedHeadSha: opts.expectedHead } : {}),
+              });
+            },
+          );
           if (opts.json) {
             console.log(JSON.stringify(res, null, 2));
             return;
@@ -143,19 +191,29 @@ export function registerWorkspaceCommands(program: Command): void {
       try {
         const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
         if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-        const service = createWorkspaceService({
-          stores: opened.stores,
-          hostRouter: createLocalHostRouter(host),
-          clock: createLocalClock(),
-          hash: createLocalHash(),
-        });
-        const record = await service.worktreeCreate({
-          sessionId: session.sessionId,
-          repoPath: ctx.repoPath,
-          label: opts.label,
-          ...(opts.base !== undefined ? { baseRef: opts.base } : {}),
-        });
+        const record = await withLazyRepoLease(
+          {
+            canonicalRepoRoot: ctx.canonicalRepoRoot,
+            dbPath: ctx.dbPath,
+            sessionId: session.sessionId,
+            allowDelegation: false,
+          },
+          async () => {
+            const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+            const service = createWorkspaceService({
+              stores: opened.stores,
+              hostRouter: createLocalHostRouter(host),
+              clock: createLocalClock(),
+              hash: createLocalHash(),
+            });
+            return service.worktreeCreate({
+              sessionId: session.sessionId,
+              repoPath: ctx.repoPath,
+              label: opts.label,
+              ...(opts.base !== undefined ? { baseRef: opts.base } : {}),
+            });
+          },
+        );
         if (opts.json) {
           console.log(JSON.stringify(record, null, 2));
           return;
@@ -219,19 +277,29 @@ export function registerWorkspaceCommands(program: Command): void {
         try {
           const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
           if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-          const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-          const service = createWorkspaceService({
-            stores: opened.stores,
-            hostRouter: createLocalHostRouter(host),
-            clock: createLocalClock(),
-            hash: createLocalHash(),
-          });
-          const res = await service.worktreeMerge({
-            sessionId: session.sessionId,
-            worktreeId: opts.id,
-            ...(opts.message !== undefined ? { message: opts.message } : {}),
-            ...(opts.expectedHead !== undefined ? { expectedHeadSha: opts.expectedHead } : {}),
-          });
+          const res = await withLazyRepoLease(
+            {
+              canonicalRepoRoot: ctx.canonicalRepoRoot,
+              dbPath: ctx.dbPath,
+              sessionId: session.sessionId,
+              allowDelegation: false,
+            },
+            async () => {
+              const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+              const service = createWorkspaceService({
+                stores: opened.stores,
+                hostRouter: createLocalHostRouter(host),
+                clock: createLocalClock(),
+                hash: createLocalHash(),
+              });
+              return service.worktreeMerge({
+                sessionId: session.sessionId,
+                worktreeId: opts.id,
+                ...(opts.message !== undefined ? { message: opts.message } : {}),
+                ...(opts.expectedHead !== undefined ? { expectedHeadSha: opts.expectedHead } : {}),
+              });
+            },
+          );
           if (opts.json) {
             console.log(JSON.stringify(res, null, 2));
             return;
@@ -265,19 +333,29 @@ export function registerWorkspaceCommands(program: Command): void {
         try {
           const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
           if (!session) throw new CliError("NO_SESSION", "run `belay init` first.");
-          const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
-          const service = createWorkspaceService({
-            stores: opened.stores,
-            hostRouter: createLocalHostRouter(host),
-            clock: createLocalClock(),
-            hash: createLocalHash(),
-          });
-          const res = await service.worktreeCleanup({
-            sessionId: session.sessionId,
-            worktreeId: opts.id,
-            ...(opts.deleteBranch === true ? { deleteBranch: true } : {}),
-            ...(opts.force === true ? { force: true } : {}),
-          });
+          const res = await withLazyRepoLease(
+            {
+              canonicalRepoRoot: ctx.canonicalRepoRoot,
+              dbPath: ctx.dbPath,
+              sessionId: session.sessionId,
+              allowDelegation: false,
+            },
+            async () => {
+              const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+              const service = createWorkspaceService({
+                stores: opened.stores,
+                hostRouter: createLocalHostRouter(host),
+                clock: createLocalClock(),
+                hash: createLocalHash(),
+              });
+              return service.worktreeCleanup({
+                sessionId: session.sessionId,
+                worktreeId: opts.id,
+                ...(opts.deleteBranch === true ? { deleteBranch: true } : {}),
+                ...(opts.force === true ? { force: true } : {}),
+              });
+            },
+          );
           if (opts.json) {
             console.log(JSON.stringify(res, null, 2));
             return;

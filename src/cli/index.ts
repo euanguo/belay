@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { BELAY_BRANDING } from "../domain/index.ts";
 import { registerCoreCommands } from "./commands/core.ts";
 import { registerGateCommands } from "./commands/gate.ts";
+import { registerLoopCommands } from "./commands/loop.ts";
 import { registerReviewCommands } from "./commands/review.ts";
 import { registerSkillCommands } from "./commands/skill.ts";
 import { registerVerifyCommands } from "./commands/verify.ts";
@@ -23,6 +24,7 @@ async function main(): Promise<void> {
   registerVerifyCommands(program);
   registerSkillCommands(program);
   registerGateCommands(program);
+  registerLoopCommands(program);
   registerReviewCommands(program);
   registerWorkspaceCommands(program);
   registerHookCommands(program);

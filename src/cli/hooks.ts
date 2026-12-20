@@ -183,12 +183,14 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
 
   const lexRel = normalizeRepoRelPath(lexFromRoot);
   let realRel = lexRel;
+  let canonicalTarget = absTarget;
   try {
     const canonical = resolveDeepestRealPath(absTarget);
     if (!isInsideRoot(realRepo, canonical, { nocase: ignoreCase })) {
       denyPreEdit(`SYMLINK_ESCAPE: '${parsed.data.path}' resolves outside repository root`);
       return;
     }
+    canonicalTarget = canonical;
     realRel = normalizeRepoRelPath(path.relative(realRepo, canonical));
   } catch {
     denyPreEdit(`SYMLINK_ESCAPE: unable to safely resolve '${parsed.data.path}'`);
@@ -211,6 +213,23 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
         denyPreEdit(`SCOPE_VIOLATION: '${rel}' is outside allowed scopeGlobs`);
         return;
       }
+    }
+  }
+
+  if (existsSync(ctx.dbPath)) {
+    const { assertNoConflictingRepoLease } = await import("../adapters/local/lease.ts");
+    try {
+      await assertNoConflictingRepoLease({
+        canonicalRepoRoot: ctx.canonicalRepoRoot,
+        dbPath: ctx.dbPath,
+        ownerPid: process.pid,
+        repoPath: realRepo,
+        targetPath: canonicalTarget,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      denyPreEdit(msg.startsWith("SESSION_LEASE_HELD") ? msg : `SESSION_LEASE_HELD: ${msg}`);
+      return;
     }
   }
 
