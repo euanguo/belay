@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BELAY_BRANDING, type CheckpointRecord } from "../../domain/index.ts";
@@ -10,7 +10,7 @@ import type {
 } from "../../ports/index.ts";
 import { assertRepoStateClean, writeRepoAnchors } from "../support/repo-state.ts";
 import { matchesAnyGlob, normalizeRepoRelPath } from "../support/scope.ts";
-import { readHeadSha, resolveMainRepositoryRoot } from "./inspect.ts";
+import { readHeadSha, readTreeSha, resolveMainRepositoryRoot } from "./inspect.ts";
 import { assertValidGitRef, runGit } from "./run-git.ts";
 
 /**
@@ -77,15 +77,47 @@ export async function prepareCheckpoint(input: PrepareCheckpointInput): Promise<
   const checkpointId = `chk_${createdAt.toString(36)}_${sanitizeRefLabel(label).slice(0, 24)}`;
   const refName = assertValidGitRef(`${BELAY_BRANDING.refPrefix}/checkpoints/${checkpointId}`);
 
-  const stash = await runGit({
-    cwd: main.repoRoot,
-    subcommand: "stash",
-    args: ["create", `belay checkpoint: ${label}`],
-    timeoutMs: 120_000,
-    allowNonZeroExit: true,
-  });
-  const sha =
-    stash.exitCode === 0 && stash.stdout.trim().length > 0 ? stash.stdout.trim() : headSha;
+  // Build a clean single-parent tree commit (tracked + untracked) using a temp
+  // index so HEAD, the real index, and the stash stack are never mutated.
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "belay-chk-"));
+  chmodSync(tempDir, 0o700);
+  const tempIndex = path.join(tempDir, "index");
+  let sha = headSha;
+  try {
+    await runGit({
+      cwd: main.repoRoot,
+      subcommand: "reset",
+      args: ["--mixed", headSha],
+      gitIndexFile: tempIndex,
+      timeoutMs: 60_000,
+    });
+    await runGit({
+      cwd: main.repoRoot,
+      subcommand: "add",
+      args: ["-A"],
+      gitIndexFile: tempIndex,
+      timeoutMs: 120_000,
+    });
+    const treeRes = await runGit({
+      cwd: main.repoRoot,
+      subcommand: "write-tree",
+      gitIndexFile: tempIndex,
+      timeoutMs: 60_000,
+    });
+    const treeSha = treeRes.stdout.trim();
+    const headTreeSha = await readTreeSha(main.repoRoot);
+    if (treeSha.length > 0 && treeSha !== headTreeSha) {
+      const commitRes = await runGit({
+        cwd: main.repoRoot,
+        subcommand: "commit-tree",
+        args: [treeSha, "-p", headSha, "-m", `belay checkpoint: ${label}`],
+        timeoutMs: 60_000,
+      });
+      sha = commitRes.stdout.trim();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 
   await runGit({
     cwd: main.repoRoot,
@@ -99,7 +131,7 @@ export async function prepareCheckpoint(input: PrepareCheckpointInput): Promise<
   return { checkpointId, refName, sha, label, createdAt };
 }
 
-/** Hard-resets HEAD to a verified local commit SHA after checking repo state is clean. */
+/** Hard-resets HEAD to a verified normal checkpoint or ancestor commit (never raw stash merges). */
 export async function rollbackToSha(
   input: RollbackToShaInput,
 ): Promise<{ readonly headSha: string }> {
@@ -115,10 +147,69 @@ export async function rollbackToSha(
   if (typeRes.exitCode !== 0 || typeRes.stdout.trim() !== "commit") {
     throw new Error(`INVALID_CHECKPOINT: ${input.targetSha} is not a commit object`);
   }
+  const canonicalRes = await runGit({
+    cwd: main.repoRoot,
+    subcommand: "rev-parse",
+    args: ["--verify", `${safeSha}^{commit}`],
+  });
+  const canonicalSha = canonicalRes.stdout.trim().toLowerCase();
+
+  const metaRes = await runGit({
+    cwd: main.repoRoot,
+    subcommand: "show",
+    args: ["--no-patch", "--format=%P%n%s", canonicalSha],
+  });
+  const [parentsLine = "", subjectLine = ""] = metaRes.stdout.split(/\r?\n/u);
+  const parents = parentsLine.trim().split(/\s+/u).filter(Boolean);
+  if (parents.length >= 2 && /^(?:WIP on |On |index on )/u.test(subjectLine.trim())) {
+    throw new Error(
+      `INVALID_CHECKPOINT: refusing rollback onto multi-parent stash commit ${canonicalSha}`,
+    );
+  }
+
+  const ancestorRes = await runGit({
+    cwd: main.repoRoot,
+    subcommand: "merge-base",
+    args: ["--is-ancestor", canonicalSha, "HEAD"],
+    allowNonZeroExit: true,
+  });
+  const isAncestor = ancestorRes.exitCode === 0;
+  let isAnchored = false;
+  if (!isAncestor) {
+    const refsRes = await runGit({
+      cwd: main.repoRoot,
+      subcommand: "for-each-ref",
+      args: ["--format=%(objectname)", `${BELAY_BRANDING.refPrefix}/checkpoints`],
+      allowNonZeroExit: true,
+    });
+    if (refsRes.exitCode === 0) {
+      isAnchored = refsRes.stdout
+        .split(/\r?\n/u)
+        .map((line) => line.trim().toLowerCase())
+        .includes(canonicalSha);
+    }
+  }
+  if (!isAncestor && !isAnchored) {
+    throw new Error(
+      `INVALID_CHECKPOINT: ${canonicalSha} is neither an ancestor of HEAD nor anchored under ${BELAY_BRANDING.refPrefix}/checkpoints/`,
+    );
+  }
+
+  // Preserve uncommitted/untracked edits with a safety checkpoint before hard reset.
+  const dirtyStatus = await runGit({
+    cwd: main.repoRoot,
+    subcommand: "status",
+    args: ["--porcelain=v1", "--untracked-files=all"],
+    timeoutMs: 120_000,
+  });
+  if (dirtyStatus.stdout.trim().length > 0) {
+    await prepareCheckpoint({ repoPath: main.repoRoot, label: "pre-rollback-safety" });
+  }
+
   await runGit({
     cwd: main.repoRoot,
     subcommand: "reset",
-    args: ["--hard", safeSha],
+    args: ["--hard", canonicalSha],
     timeoutMs: 120_000,
   });
   const headSha = await readHeadSha(main.repoRoot);
@@ -212,6 +303,12 @@ export async function localCommit(input: LocalCommitInput): Promise<LocalCommitR
     if (staged.length === 0) {
       throw new Error("NOTHING_TO_COMMIT: no staged changes available for local commit");
     }
+    const preCommitHead = await readHeadSha(main.repoRoot);
+    if (preCommitHead !== parentSha) {
+      throw new Error(
+        `STALE_HEAD: expected ${parentSha ?? "unborn"}, found ${preCommitHead ?? "unborn"}`,
+      );
+    }
     await runGit({
       cwd: main.repoRoot,
       subcommand: "commit",
@@ -227,15 +324,20 @@ export async function localCommit(input: LocalCommitInput): Promise<LocalCommitR
 
   const patterns = validateScopedPatterns(input.paths);
   const candidates = await listCandidateChangedPaths(main.repoRoot, parentSha);
-  const matchedFiles = candidates.filter((file) => matchesAnyGlob(file, patterns));
+  const candidateSet = new Set(candidates);
+  const matchesPattern = (file: string, pattern: string): boolean =>
+    candidateSet.has(pattern) ? file === pattern : matchesAnyGlob(file, [pattern]);
+  const matchedFiles = candidates.filter((file) =>
+    patterns.some((pattern) => matchesPattern(file, pattern)),
+  );
   if (matchedFiles.length === 0) {
     throw new Error("NOTHING_TO_COMMIT: no changed file matches the requested paths");
   }
+  const literalMatched = matchedFiles.map((file) => `:(literal)${file}`);
 
-  const tempIndex = path.join(
-    os.tmpdir(),
-    `belay-index-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}.idx`,
-  );
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "belay-idx-"));
+  chmodSync(tempDir, 0o700);
+  const tempIndex = path.join(tempDir, "index");
   try {
     if (parentSha !== null) {
       await runGit({
@@ -249,7 +351,7 @@ export async function localCommit(input: LocalCommitInput): Promise<LocalCommitR
     await runGit({
       cwd: main.repoRoot,
       subcommand: "add",
-      args: ["-A", "--", ...matchedFiles],
+      args: ["-A", "--", ...literalMatched],
       gitIndexFile: tempIndex,
       timeoutMs: 120_000,
     });
@@ -263,9 +365,17 @@ export async function localCommit(input: LocalCommitInput): Promise<LocalCommitR
     if (staged.length === 0) {
       throw new Error("NOTHING_TO_COMMIT: no staged changes match the requested paths");
     }
-    const outOfScope = staged.filter((file) => !matchesAnyGlob(file, patterns));
+    const outOfScope = staged.filter(
+      (file) => !patterns.some((pattern) => matchesPattern(file, pattern)),
+    );
     if (outOfScope.length > 0) {
       throw new Error(`PATH_OUT_OF_SCOPE: ${outOfScope.slice(0, 16).join(", ")}`);
+    }
+    const preCommitHead = await readHeadSha(main.repoRoot);
+    if (preCommitHead !== parentSha) {
+      throw new Error(
+        `STALE_HEAD: expected ${parentSha ?? "unborn"}, found ${preCommitHead ?? "unborn"}`,
+      );
     }
     await runGit({
       cwd: main.repoRoot,
@@ -284,12 +394,11 @@ export async function localCommit(input: LocalCommitInput): Promise<LocalCommitR
     await runGit({
       cwd: main.repoRoot,
       subcommand: "reset",
-      args: ["--", ...staged],
+      args: ["--", ...staged.map((file) => `:(literal)${file}`)],
       timeoutMs: 60_000,
     });
     return { sha, parentSha, paths: staged.sort() };
   } finally {
-    rmSync(tempIndex, { force: true });
-    rmSync(`${tempIndex}.lock`, { force: true });
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }

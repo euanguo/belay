@@ -93,6 +93,7 @@ export interface ClockPort {
 export interface HashPort {
   sha256Hex(value: string): string;
   randomId(prefix: string): string;
+  randomTokenHex?(bytes?: number): string;
 }
 
 export interface LoggerPort {

@@ -33,12 +33,21 @@ export interface SeatSubmissionInput {
 export interface RejectedClosure {
   readonly findingKey: string;
   readonly seatKey: string;
-  readonly reason: "unknown_finding" | "thin_proof" | "dispute_open" | "cross_seat_veto";
+  readonly reason:
+    | "unknown_finding"
+    | "thin_proof"
+    | "dispute_open"
+    | "same_round_self_closure"
+    | "cross_seat_veto"
+    | "insufficient_closure_consensus"
+    | "stale_head_closure";
 }
 
 export interface ReduceRoundInput {
   readonly sessionId: string;
   readonly roundId: string;
+  readonly roundHeadSha?: string | null;
+  readonly findingCreatedHeadShas?: Readonly<Record<string, string | null>>;
   readonly existing: readonly ReviewFindingRecord[];
   readonly submissions: readonly SeatSubmissionInput[];
   readonly requiredSeats: readonly string[];
@@ -59,75 +68,26 @@ export interface ReduceRoundResult {
   readonly rejectedClosures: readonly RejectedClosure[];
 }
 
-const LINE_BUCKET_SIZE = 5;
-const MAX_EVIDENCE_ITEMS = 16;
+import {
+  deriveCanonicalFindingKey,
+  matchesNormalizedIdentity,
+  normalizeFindingKey,
+  normalizeSlug,
+} from "./finding-key.ts";
 
-function normalizeSlug(raw: string, maxLen = 64): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "");
-  return cleaned.slice(0, maxLen);
-}
-
-function normalizeFilePath(raw: string | undefined): string {
-  if (raw === undefined) return "";
-  let normalized = raw.replaceAll("\\", "/").trim().toLowerCase();
-  while (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
-  }
-  return normalized;
-}
-
-export function normalizeFindingKey(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._:/-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "");
-  return (cleaned.length > 0 ? cleaned : "finding").slice(0, 128);
-}
-
-function lineBucket(line: number | undefined | null): number | null {
-  if (line === undefined || line === null || !Number.isFinite(line) || line <= 0) {
-    return null;
-  }
-  return Math.floor((line - 1) / LINE_BUCKET_SIZE);
-}
-
-/**
- * Derives a canonical cross-seat deduplication key from `(defectClass, file, symbol|line-bucket)`.
- * Explicit `findingKey` is checked separately during lookup so closures can address existing rows.
- */
-export function deriveCanonicalFindingKey(input: {
-  readonly defectClass: string;
-  readonly file?: string | undefined | null;
-  readonly line?: number | undefined | null;
-  readonly symbol?: string | undefined | null;
-}): string {
-  const cls = normalizeSlug(input.defectClass, 32) || "general";
-  const file = normalizeFilePath(input.file ?? undefined);
-  const filePart = file.length > 0 ? normalizeSlug(file.replaceAll("/", "_"), 56) : "global";
-  const sym = input.symbol?.trim().toLowerCase();
-  if (sym !== undefined && sym.length > 0) {
-    const symPart = normalizeSlug(sym, 32) || "sym";
-    return normalizeFindingKey(`${cls}:${filePart}:s_${symPart}`);
-  }
-  const bucket = lineBucket(input.line);
-  if (bucket !== null) {
-    return normalizeFindingKey(`${cls}:${filePart}:b${bucket}`);
-  }
-  return normalizeFindingKey(`${cls}:${filePart}:all`);
-}
+export { deriveCanonicalFindingKey, normalizeFindingKey };
 
 export function strongerSeverity(left: FindingSeverity, right: FindingSeverity): FindingSeverity {
   return SEVERITY_RANK[left] <= SEVERITY_RANK[right] ? left : right;
 }
 
+function isDisputedBlocking(severity: FindingSeverity): boolean {
+  return severity === "P0" || severity === "P1";
+}
+
 /**
  * Blocking check: `P3` never blocks.
- * Open findings with rank `<= minBlockingSeverity` block; `disputed` P0 also remains blocking.
+ * Open findings with rank `<= minBlockingSeverity` block; `disputed` P0/P1 also remain blocking.
  */
 export function isBlockingFinding(
   finding: Pick<ReviewFindingRecord, "status" | "severity">,
@@ -135,7 +95,8 @@ export function isBlockingFinding(
 ): boolean {
   if (finding.severity === "P3") return false;
   const active =
-    finding.status === "open" || (finding.status === "disputed" && finding.severity === "P0");
+    finding.status === "open" ||
+    (finding.status === "disputed" && isDisputedBlocking(finding.severity));
   if (!active) return false;
   return SEVERITY_RANK[finding.severity] <= SEVERITY_RANK[minBlockingSeverity];
 }
@@ -155,7 +116,7 @@ export function countOpenBySeverity(
   for (const finding of findings) {
     if (
       finding.status !== "open" &&
-      !(finding.status === "disputed" && finding.severity === "P0")
+      !(finding.status === "disputed" && isDisputedBlocking(finding.severity))
     ) {
       continue;
     }
@@ -184,37 +145,7 @@ function mergeUniqueStrings(
   return out;
 }
 
-function matchesNormalizedIdentity(
-  existing: ReviewFindingRecord,
-  incoming: ReviewSubmittedFinding,
-): boolean {
-  if (incoming.findingKey !== undefined) {
-    if (normalizeFindingKey(incoming.findingKey) === existing.findingKey) {
-      return true;
-    }
-  }
-  const existingClass = normalizeSlug(existing.defectClass, 32) || "general";
-  const incomingClass = normalizeSlug(incoming.defectClass, 32) || "general";
-  if (existingClass !== incomingClass) return false;
-
-  const existingFile = normalizeFilePath(existing.file ?? undefined);
-  const incomingFile = normalizeFilePath(incoming.file);
-  if (existingFile !== incomingFile) return false;
-
-  const existingSym = existing.symbol?.trim().toLowerCase() ?? "";
-  const incomingSym = incoming.symbol?.trim().toLowerCase() ?? "";
-  if (existingSym.length > 0 && incomingSym.length > 0) {
-    return existingSym === incomingSym;
-  }
-
-  const existingBucket = lineBucket(existing.line);
-  const incomingBucket = lineBucket(incoming.line);
-  if (existingBucket !== null && incomingBucket !== null) {
-    return existingBucket === incomingBucket;
-  }
-
-  return deriveCanonicalFindingKey(existing) === deriveCanonicalFindingKey(incoming);
-}
+const MAX_EVIDENCE_ITEMS = 16;
 
 function findMatchingFinding(
   ledger: ReadonlyMap<string, ReviewFindingRecord>,
@@ -226,7 +157,9 @@ function findMatchingFinding(
   }
   const canonicalKey = deriveCanonicalFindingKey(incoming);
   const byCanonical = ledger.get(canonicalKey);
-  if (byCanonical !== undefined) return byCanonical;
+  if (byCanonical !== undefined && matchesNormalizedIdentity(byCanonical, incoming)) {
+    return byCanonical;
+  }
   for (const existing of ledger.values()) {
     if (matchesNormalizedIdentity(existing, incoming)) {
       return existing;
@@ -238,8 +171,14 @@ function findMatchingFinding(
 function mergeSeatFindings(
   ledger: Map<string, ReviewFindingRecord>,
   input: ReduceRoundInput,
-): Set<string> {
+): { readonly touched: Set<string>; readonly raisedInRound: Map<string, Set<string>> } {
   const touched = new Set<string>();
+  const raisedInRound = new Map<string, Set<string>>();
+  const recordRaiser = (key: string, seatKey: string): void => {
+    const set = raisedInRound.get(key) ?? new Set<string>();
+    set.add(seatKey);
+    raisedInRound.set(key, set);
+  };
   for (const seat of input.submissions) {
     for (const incoming of seat.findings) {
       const incomingEvidence = incoming.evidence !== undefined ? [incoming.evidence] : [];
@@ -271,6 +210,7 @@ function mergeSeatFindings(
         };
         ledger.set(created.findingKey, created);
         touched.add(created.findingKey);
+        recordRaiser(created.findingKey, seat.seatKey);
         continue;
       }
 
@@ -295,9 +235,10 @@ function mergeSeatFindings(
       };
       ledger.set(match.findingKey, merged);
       touched.add(match.findingKey);
+      recordRaiser(match.findingKey, seat.seatKey);
     }
   }
-  return touched;
+  return { touched, raisedInRound };
 }
 
 function resolveSettlementStatus(input: {
@@ -328,9 +269,19 @@ export function reduceReviewRound(input: ReduceRoundInput): ReduceRoundResult {
     input.existing.map((finding) => [finding.findingKey, { ...finding }]),
   );
 
-  const touched = mergeSeatFindings(ledger, input);
+  const { touched, raisedInRound } = mergeSeatFindings(ledger, input);
   const rejectedClosures: RejectedClosure[] = [];
   const handledClosures = new Set<string>();
+  const validClosersByKey = new Map<string, Set<string>>();
+  for (const seat of input.submissions) {
+    for (const closure of seat.closures) {
+      if (closure.proof.trim().length < CLOSURE_PROOF_MIN_LEN) continue;
+      const key = normalizeFindingKey(closure.findingKey);
+      const set = validClosersByKey.get(key) ?? new Set<string>();
+      set.add(seat.seatKey);
+      validClosersByKey.set(key, set);
+    }
+  }
 
   for (const seat of input.submissions) {
     for (const closure of seat.closures) {
@@ -363,6 +314,14 @@ export function reduceReviewRound(input: ReduceRoundInput): ReduceRoundResult {
         });
         continue;
       }
+      if (raisedInRound.get(target.findingKey)?.has(seat.seatKey) === true) {
+        rejectedClosures.push({
+          findingKey: closure.findingKey,
+          seatKey: seat.seatKey,
+          reason: "same_round_self_closure",
+        });
+        continue;
+      }
       const vetoed = input.submissions.some(
         (other) =>
           other.seatKey !== seat.seatKey &&
@@ -375,6 +334,40 @@ export function reduceReviewRound(input: ReduceRoundInput): ReduceRoundResult {
           reason: "cross_seat_veto",
         });
         continue;
+      }
+      // Prior-round P0/P1 findings require either an original raiser closing it
+      // OR unanimous explicit closure from all seats in a multi-seat round.
+      const isPriorBlocking =
+        target.roundId !== input.roundId && (target.severity === "P0" || target.severity === "P1");
+      if (isPriorBlocking) {
+        const closers = validClosersByKey.get(target.findingKey) ?? new Set<string>();
+        const hasOriginalRaiser = [...closers].some((closer) => target.raisedBy.includes(closer));
+        const hasMultiSeatConsensus =
+          input.requiredSeats.length > 1 &&
+          input.requiredSeats.every((reqSeat) => closers.has(reqSeat));
+        if (!hasOriginalRaiser && !hasMultiSeatConsensus) {
+          rejectedClosures.push({
+            findingKey: closure.findingKey,
+            seatKey: seat.seatKey,
+            reason: "insufficient_closure_consensus",
+          });
+          continue;
+        }
+        const createdHead = input.findingCreatedHeadShas?.[target.findingKey] ?? null;
+        if (
+          target.severity === "P0" &&
+          input.roundHeadSha !== undefined &&
+          input.roundHeadSha !== null &&
+          createdHead !== null &&
+          input.roundHeadSha.trim().toLowerCase() === createdHead.trim().toLowerCase()
+        ) {
+          rejectedClosures.push({
+            findingKey: closure.findingKey,
+            seatKey: seat.seatKey,
+            reason: "stale_head_closure",
+          });
+          continue;
+        }
       }
       handledClosures.add(target.findingKey);
       ledger.set(target.findingKey, {

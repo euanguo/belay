@@ -11,7 +11,7 @@ import { sha256Hex } from "../support/hash.ts";
  * with `shell: false`; pre-configured gate command strings from `.belay/config.json`
  * execute via an explicit controlled shell.
  */
-const DETACHED_RUNNER_SOURCE = String.raw`import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+const DETACHED_RUNNER_SOURCE = String.raw`import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
@@ -20,6 +20,7 @@ if (!metaPath) process.exit(2);
 const meta = JSON.parse(readFileSync(metaPath, "utf8"));
 const jobsDir = path.dirname(metaPath);
 const jobId = String(meta.jobId);
+const runtimePath = path.join(jobsDir, jobId + ".runtime.json");
 const progressPath = path.join(jobsDir, jobId + ".progress.json");
 const cancelPath = path.join(jobsDir, jobId + ".cancel");
 const donePath = path.join(jobsDir, jobId + ".done.json");
@@ -124,11 +125,14 @@ const progress = {
   commandResults: [],
 };
 
-meta.pid = process.pid;
-meta.pgid = null;
-meta.processStartTime = captureStart(process.pid);
-meta.finishedAt = null;
-meta.timedOut = false;
+const runtime = {
+  pid: process.pid,
+  pgid: null,
+  pgidStartTime: null,
+  processStartTime: captureStart(process.pid),
+  finishedAt: null,
+  timedOut: false,
+};
 
 const logWriter = createLogWriter(meta.logPath);
 let finalized = false;
@@ -139,7 +143,7 @@ let activeKillTimer = null;
 let lastFlush = 0;
 
 function writeMeta() {
-  try { atomicJson(metaPath, meta); } catch { /* best effort */ }
+  try { atomicJson(runtimePath, runtime); } catch { /* best effort */ }
 }
 
 function writeProgress(force) {
@@ -166,10 +170,18 @@ function createDone(status, exitCode, timedOut, finishedAt) {
     logPath: meta.logPath || null,
     commandResults: progress.commandResults || [],
   };
+  const tmpPath = path.join(jobsDir, "." + jobId + ".done." + process.pid + "." + Date.now().toString(36) + ".tmp");
+  const buf = Buffer.from(JSON.stringify(payload), "utf8");
   let fd = null;
   try {
-    fd = openSync(donePath, "wx");
-    writeSync(fd, JSON.stringify(payload));
+    fd = openSync(tmpPath, "wx", 0o600);
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    closeSync(fd);
+    fd = null;
+    linkSync(tmpPath, donePath);
     return true;
   } catch {
     return false;
@@ -177,6 +189,7 @@ function createDone(status, exitCode, timedOut, finishedAt) {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* best effort */ }
     }
+    try { unlinkSync(tmpPath); } catch { /* best effort */ }
   }
 }
 
@@ -222,6 +235,7 @@ const timeoutTimer = setTimeout(() => {
 function spawnCommand(spec, accumulated) {
   return new Promise((resolve) => {
     const env = Object.assign({}, process.env, { CI: "1", BELAY_HOST: "1" });
+    delete env.BELAY_SEAT_TOKEN;
     let child;
     if (Array.isArray(spec)) {
       const cmd = String(spec[0] || "");
@@ -250,7 +264,8 @@ function spawnCommand(spec, accumulated) {
       });
     }
     activeChild = child;
-    meta.pgid = child.pid || null;
+    runtime.pgid = child.pid || null;
+    runtime.pgidStartTime = child.pid ? captureStart(child.pid) : null;
     writeMeta();
     let settled = false;
     let outputChunk = "";
@@ -270,7 +285,9 @@ function spawnCommand(spec, accumulated) {
       if (settled) return;
       settled = true;
       activeChild = null;
-      meta.pgid = null;
+      runtime.pgid = null;
+      runtime.pgidStartTime = null;
+      writeMeta();
       resolve({
         command: formatCommand(spec),
         exitCode: code === null || code === undefined ? 1 : code,
@@ -296,8 +313,8 @@ function finalize(status, exitCode) {
   if (activeKillTimer !== null) clearTimeout(activeKillTimer);
   const finishedAt = Date.now();
   const timedOut = status === "timed_out";
-  meta.finishedAt = finishedAt;
-  meta.timedOut = timedOut;
+  runtime.finishedAt = finishedAt;
+  runtime.timedOut = timedOut;
   progress.heartbeatAt = finishedAt;
   progress.progressPct = status === "cancelled" ? progress.progressPct : 100;
   writeMeta();

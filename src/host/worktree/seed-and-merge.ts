@@ -1,7 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { MergeWorktreeInput, MergeWorktreeResult } from "../../ports/index.ts";
-import { localCommit } from "../git/commit-checkpoint.ts";
 import { readCurrentBranch, readHeadSha, resolveMainRepositoryRoot } from "../git/inspect.ts";
 import { assertValidGitRef, runGit } from "../git/run-git.ts";
 import { assertRepoStateClean } from "../support/repo-state.ts";
@@ -40,18 +39,18 @@ async function requireManagedWorktreeBranch(worktreePath: string): Promise<strin
   return assertValidGitRef(branch);
 }
 
-async function commitSliceIfDirty(worktreePath: string): Promise<void> {
+async function assertWorktreeClean(worktreePath: string): Promise<void> {
   const status = await runGit({
     cwd: worktreePath,
     subcommand: "status",
     args: ["--porcelain=v1", "--untracked-files=all"],
     timeoutMs: 120_000,
   });
-  if (status.stdout.trim().length === 0) return;
-  await localCommit({
-    repoPath: worktreePath,
-    message: "chore(belay): snapshot slice worktree before integration",
-  });
+  if (status.stdout.trim().length > 0) {
+    throw new Error(
+      `WORKTREE_DIRTY: slice worktree has uncommitted or untracked changes; commit explicitly before merging`,
+    );
+  }
 }
 
 async function reverseMergeTarget(
@@ -93,6 +92,11 @@ async function reverseMergeTarget(
     args: ["--abort"],
     allowNonZeroExit: true,
   });
+  if (conflicts.length === 0) {
+    throw new Error(
+      `MERGE_FAILED: reverse-merge failed without conflict paths: ${merge.stderr.trim() || "unknown git merge error"}`,
+    );
+  }
   return { ok: false, conflicts };
 }
 
@@ -136,7 +140,7 @@ export async function mergeWorktree(input: MergeWorktreeInput): Promise<MergeWor
 
   await assertRepoStateClean(resolvedWorktree);
   const branch = await requireManagedWorktreeBranch(resolvedWorktree);
-  await commitSliceIfDirty(resolvedWorktree);
+  await assertWorktreeClean(resolvedWorktree);
 
   const strategy = input.strategy ?? "reverse_merge_self_heal";
   if (strategy === "reverse_merge_self_heal") {
@@ -146,6 +150,16 @@ export async function mergeWorktree(input: MergeWorktreeInput): Promise<MergeWor
     }
   }
 
+  // Re-verify HEAD immediately before git merge to close the async TOCTOU window.
+  const preMergeHead = await readHeadSha(main.repoRoot);
+  const expectedBeforeMerge =
+    input.expectedHeadSha?.trim().toLowerCase() ?? integrationHead.toLowerCase();
+  if (preMergeHead === null || preMergeHead.toLowerCase() !== expectedBeforeMerge) {
+    throw new Error(
+      `STALE_HEAD: expected ${input.expectedHeadSha ?? integrationHead}, found ${preMergeHead ?? "unborn"}`,
+    );
+  }
+
   const alreadyMerged = await runGit({
     cwd: main.repoRoot,
     subcommand: "merge-base",
@@ -153,7 +167,7 @@ export async function mergeWorktree(input: MergeWorktreeInput): Promise<MergeWor
     allowNonZeroExit: true,
   });
   if (alreadyMerged.exitCode === 0) {
-    return { merged: true, headSha: integrationHead, conflicts: [] };
+    return { merged: true, headSha: preMergeHead, conflicts: [] };
   }
 
   const merge = await runGit({
@@ -179,6 +193,11 @@ export async function mergeWorktree(input: MergeWorktreeInput): Promise<MergeWor
       args: ["--abort"],
       allowNonZeroExit: true,
     });
+    if (conflicts.length === 0) {
+      throw new Error(
+        `MERGE_FAILED: ${merge.stderr.trim() || "git merge exited non-zero without conflict paths"}`,
+      );
+    }
     return { merged: false, headSha: null, conflicts };
   }
 

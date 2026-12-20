@@ -21,8 +21,10 @@ import {
   mergeWorktree,
   prepareCheckpoint,
   pruneReviewSnapshots,
+  readCurrentBranch,
   readDiff,
   readTreeDiff,
+  resolveMainRepositoryRoot,
   rollbackToSha,
 } from "../../host/index.ts";
 import type { HostPort } from "../../ports/index.ts";
@@ -134,6 +136,15 @@ export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPor
 
   return {
     captureFingerprint: ({ repoPath }) => captureArtifactFingerprint(repoPath),
+    readCurrentBranch: ({ repoPath }) => readCurrentBranch(repoPath),
+    loadTrustedConfig: async ({ repoPath, baseRef }) => {
+      const ref = baseRef ?? null;
+      const dirty = await isBelayConfigDirty(repoPath, ref);
+      const config = dirty
+        ? await loadBelayConfigFromRef(repoPath, ref)
+        : loadBelayConfig(repoPath);
+      return { config, dirty };
+    },
     evaluateAntiGoodhart: (input) => evaluateAntiGoodhart(input),
     listSkills: async ({ repoPath, includeGlobal }) => {
       const discovered = discoverAndAuditSkills({
@@ -173,13 +184,17 @@ export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPor
           ? { hostDataDir: defaultHostDataDir }
           : {}),
       }),
-    pruneReviewSnapshots: (input) =>
-      pruneReviewSnapshots({
+    pruneReviewSnapshots: async (input) => {
+      let hostDataDir = input.hostDataDir ?? defaultHostDataDir;
+      if (hostDataDir === undefined && input.repoPath !== undefined) {
+        const main = await resolveMainRepositoryRoot(input.repoPath);
+        hostDataDir = main.belayDataDir;
+      }
+      return pruneReviewSnapshots({
         ...input,
-        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
-          ? { hostDataDir: defaultHostDataDir }
-          : {}),
-      }),
+        ...(hostDataDir !== undefined ? { hostDataDir } : {}),
+      });
+    },
     createWorktree: (input) =>
       createWorktree({
         ...input,

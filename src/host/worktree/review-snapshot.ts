@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -74,6 +75,19 @@ function defaultHostDataDir(commonGitDir: string): string {
   return path.join(commonGitDir, BELAY_BRANDING.id);
 }
 
+function tryLstat(target: string): Stats | null {
+  try {
+    return lstatSync(target);
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 async function applyTrackedChanges(
   repoRoot: string,
   snapshotPath: string,
@@ -105,12 +119,11 @@ async function applyTrackedChanges(
     timeoutMs: 120_000,
   });
   if (diff.stdout.trim().length === 0) return;
-  const patchPath = path.join(
-    os.tmpdir(),
-    `belay-review-${process.pid}-${Date.now().toString(36)}.patch`,
-  );
-  writeFileSync(patchPath, diff.stdout, "utf8");
+  const patchDir = mkdtempSync(path.join(os.tmpdir(), "belay-review-"));
+  chmodSync(patchDir, 0o700);
+  const patchPath = path.join(patchDir, "changes.patch");
   try {
+    writeFileSync(patchPath, diff.stdout, { encoding: "utf8", flag: "wx", mode: 0o600 });
     await runGit({
       cwd: snapshotPath,
       subcommand: "apply",
@@ -118,7 +131,7 @@ async function applyTrackedChanges(
       timeoutMs: 120_000,
     });
   } finally {
-    rmSync(patchPath, { force: true });
+    rmSync(patchDir, { recursive: true, force: true });
   }
 }
 
@@ -228,9 +241,9 @@ export async function createReviewSnapshot(
 
   const safeRoundName = sanitizeSegment(input.roundId);
   const snapshotPath = path.join(root, safeRoundName);
-  if (existsSync(snapshotPath)) {
-    const stat = lstatSync(snapshotPath);
-    if (stat.isSymbolicLink()) {
+  const existingSnapStat = tryLstat(snapshotPath);
+  if (existingSnapStat !== null) {
+    if (existingSnapStat.isSymbolicLink()) {
       throw new Error(`SNAPSHOT_SYMLINK_ESCAPE: refusing symlink at ${snapshotPath}`);
     }
     restoreWritableModes(snapshotPath);
@@ -268,10 +281,10 @@ export async function createReviewSnapshot(
 
     // Strip `.git` completely so review seats cannot traverse back into the live repo.
     const dotGitPath = path.join(snapshotPath, ".git");
-    if (existsSync(dotGitPath)) {
+    if (tryLstat(dotGitPath) !== null) {
       rmSync(dotGitPath, { recursive: true, force: false });
     }
-    if (existsSync(dotGitPath)) {
+    if (tryLstat(dotGitPath) !== null) {
       throw new Error(`SNAPSHOT_GIT_STRIP_FAILED: .git still exists at ${dotGitPath}`);
     }
     await runGit({ cwd: main.repoRoot, subcommand: "worktree", args: ["prune"] });
@@ -405,6 +418,18 @@ export async function pruneReviewSnapshots(
       continue;
     }
     for (const entry of entries) {
+      if (entry.name.startsWith(".index-")) {
+        const idxPath = path.join(root, entry.name);
+        const idxStat = tryLstat(idxPath);
+        if (
+          idxStat !== null &&
+          !idxStat.isSymbolicLink() &&
+          now - idxStat.mtimeMs >= input.maxAgeMs
+        ) {
+          rmSync(idxPath, { force: true });
+        }
+        continue;
+      }
       if (entry.name.startsWith(".") || !entry.isDirectory() || activeNames.has(entry.name)) {
         continue;
       }

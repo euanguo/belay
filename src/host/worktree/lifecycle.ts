@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -132,12 +133,11 @@ async function seedWorkingTreeSnapshot(
       timeoutMs: 120_000,
     });
     if (diff.stdout.trim().length > 0) {
-      const patchPath = path.join(
-        os.tmpdir(),
-        `belay-seed-${process.pid}-${Date.now().toString(36)}.patch`,
-      );
-      writeFileSync(patchPath, diff.stdout, "utf8");
+      const patchDir = mkdtempSync(path.join(os.tmpdir(), "belay-seed-"));
+      chmodSync(patchDir, 0o700);
+      const patchPath = path.join(patchDir, "changes.patch");
       try {
+        writeFileSync(patchPath, diff.stdout, { encoding: "utf8", flag: "wx", mode: 0o600 });
         await runGit({
           cwd: worktreePath,
           subcommand: "apply",
@@ -145,7 +145,7 @@ async function seedWorkingTreeSnapshot(
           timeoutMs: 120_000,
         });
       } finally {
-        rmSync(patchPath, { force: true });
+        rmSync(patchDir, { recursive: true, force: true });
       }
     }
   }

@@ -27,6 +27,7 @@ import {
   terminateJobProcesses,
   writeCancelSentinel,
   writeJobMeta,
+  writeJobPid,
   writeJobProgress,
 } from "./detached-job-store.ts";
 import { JobWatcherRegistry } from "./detached-job-watcher.ts";
@@ -163,15 +164,17 @@ export class HostJobManager {
     });
 
     const runnerPath = ensureDetachedRunner(targetDir);
+    const runnerEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      CI: "1",
+      BELAY_HOST: "1",
+    };
+    delete runnerEnv.BELAY_SEAT_TOKEN;
     const child = spawn(process.execPath, [runnerPath, paths.metaPath], {
       cwd: input.repoPath,
       detached: true,
       stdio: "ignore",
-      env: {
-        ...process.env,
-        CI: "1",
-        BELAY_HOST: "1",
-      },
+      env: runnerEnv,
     });
     child.unref();
     child.on("error", () => {
@@ -192,15 +195,9 @@ export class HostJobManager {
       }
     });
 
-    meta.pid = child.pid ?? null;
-    meta.processStartTime = child.pid !== undefined ? captureProcessStartTime(child.pid) : null;
-    const onDisk = readJobMeta(targetDir, jobId);
-    if (onDisk === null || onDisk.pid === null) {
-      writeJobMeta(targetDir, meta);
-    } else {
-      meta.pgid = onDisk.pgid;
-      meta.processStartTime = onDisk.processStartTime ?? meta.processStartTime;
-    }
+    const pid = child.pid ?? null;
+    const processStartTime = pid !== null ? captureProcessStartTime(pid) : null;
+    writeJobPid(targetDir, jobId, pid, processStartTime);
 
     this.watchers.register({
       jobId,

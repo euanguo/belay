@@ -4,6 +4,7 @@ import type {
   DebtRecord,
   ExternalEvidenceReceipt,
   SessionRecord,
+  SessionStatus,
 } from "../../domain/index.ts";
 import {
   AcceptanceScenarioSchema,
@@ -12,50 +13,18 @@ import {
   SessionRecordSchema,
 } from "../../domain/index.ts";
 import type { SqlDatabaseLike } from "../../ports/index.ts";
+import {
+  nnum,
+  nstr,
+  num,
+  parseJsonArray,
+  parseJsonRecord,
+  parseJsonStringArray,
+  type Row,
+  runTx,
+  str,
+} from "./row-helpers.ts";
 import { applyBelaySchema } from "./schema.ts";
-
-type Row = Record<string, unknown>;
-
-function str(row: Row, key: string): string {
-  const value = row[key];
-  return typeof value === "string" ? value : "";
-}
-
-function nstr(row: Row, key: string): string | null {
-  const value = row[key];
-  return typeof value === "string" ? value : null;
-}
-
-function num(row: Row, key: string): number {
-  const value = row[key];
-  if (typeof value === "number") return value;
-  if (typeof value === "bigint") return Number(value);
-  return 0;
-}
-
-function nnum(row: Row, key: string): number | null {
-  const value = row[key];
-  if (typeof value === "number") return value;
-  if (typeof value === "bigint") return Number(value);
-  return null;
-}
-
-function runTx<T>(db: SqlDatabaseLike, fn: () => T): T {
-  if (typeof db.withTx === "function") return db.withTx(fn);
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* preserve original error */
-    }
-    throw error;
-  }
-}
 
 function mapSession(row: Row): SessionRecord {
   return SessionRecordSchema.parse({
@@ -72,14 +41,13 @@ function mapSession(row: Row): SessionRecord {
 }
 
 function mapScenario(row: Row): AcceptanceScenario {
-  const parsedChecks: unknown = JSON.parse(str(row, "required_checks_json") || "[]");
   return AcceptanceScenarioSchema.parse({
     scenarioId: str(row, "scenario_id"),
     sessionId: str(row, "session_id"),
     repoPath: str(row, "repo_path"),
     title: str(row, "title"),
     expectedProducer: str(row, "expected_producer"),
-    requiredChecks: Array.isArray(parsedChecks) ? parsedChecks : [],
+    requiredChecks: parseJsonArray(str(row, "required_checks_json")),
     verdict: str(row, "verdict"),
     lastReceiptDigest: nstr(row, "last_receipt_digest"),
     updatedAt: num(row, "updated_at"),
@@ -114,6 +82,14 @@ export interface StoredReceiptRecord {
   readonly createdAt: number;
 }
 
+export interface StoredEventRecord {
+  readonly eventId: string;
+  readonly sessionId: string;
+  readonly eventType: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly createdAt: number;
+}
+
 function mapReceipt(row: Row): StoredReceiptRecord {
   return {
     receiptDigest: str(row, "receipt_digest"),
@@ -125,6 +101,16 @@ function mapReceipt(row: Row): StoredReceiptRecord {
     artifactDigest: str(row, "artifact_digest"),
     controlPassed: num(row, "control_passed") === 1,
     verdict: AcceptanceVerdictSchema.parse(str(row, "verdict")),
+    createdAt: num(row, "created_at"),
+  };
+}
+
+function mapEvent(row: Row): StoredEventRecord {
+  return {
+    eventId: str(row, "event_id"),
+    sessionId: str(row, "session_id"),
+    eventType: str(row, "event_type"),
+    payload: parseJsonRecord(str(row, "payload_json")),
     createdAt: num(row, "created_at"),
   };
 }
@@ -166,14 +152,41 @@ export function createBelayLedger(db: SqlDatabaseLike) {
   }
 
   function getLatestSession(repoPath?: string): SessionRecord | null {
-    const row = repoPath
+    const sql = repoPath
+      ? `SELECT * FROM belay_sessions WHERE repo_path = ? ORDER BY updated_at DESC LIMIT 1`
+      : `SELECT * FROM belay_sessions ORDER BY updated_at DESC LIMIT 1`;
+    const row = repoPath ? db.prepare(sql).get(repoPath) : db.prepare(sql).get();
+    return row ? mapSession(row as Row) : null;
+  }
+
+  function listSessions(repoPath?: string, limit = 50): SessionRecord[] {
+    const n = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = repoPath
       ? db
           .prepare(
-            `SELECT * FROM belay_sessions WHERE repo_path = ? ORDER BY updated_at DESC LIMIT 1`,
+            `SELECT * FROM belay_sessions WHERE repo_path = ? ORDER BY updated_at DESC LIMIT ?`,
           )
-          .get(repoPath)
-      : db.prepare(`SELECT * FROM belay_sessions ORDER BY updated_at DESC LIMIT 1`).get();
-    return row ? mapSession(row as Row) : null;
+          .all(repoPath, n)
+      : db.prepare(`SELECT * FROM belay_sessions ORDER BY updated_at DESC LIMIT ?`).all(n);
+    return (rows as Row[]).map(mapSession);
+  }
+
+  function updateSessionStatus(sessionId: string, status: SessionStatus, nowMs: number): boolean {
+    const res = db
+      .prepare(`UPDATE belay_sessions SET status = ?, updated_at = ? WHERE session_id = ?`)
+      .run(status, nowMs, sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  function updateSessionCheckpoint(
+    sessionId: string,
+    checkpointSha: string | null,
+    nowMs: number,
+  ): boolean {
+    const res = db
+      .prepare(`UPDATE belay_sessions SET checkpoint_sha = ?, updated_at = ? WHERE session_id = ?`)
+      .run(checkpointSha, nowMs, sessionId);
+    return Number(res.changes) > 0;
   }
 
   function putScenario(
@@ -181,47 +194,53 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     options: { readonly authorityGranted?: boolean } = {},
   ): void {
     const valid = AcceptanceScenarioSchema.parse(scenario);
-    const existingRow = db
-      .prepare(
-        `SELECT expected_producer, required_checks_json FROM belay_acceptance_scenarios
-         WHERE session_id = ? AND scenario_id = ?`,
-      )
-      .get(valid.sessionId, valid.scenarioId) as Row | undefined;
-    if (existingRow && options.authorityGranted !== true) {
-      const existingProducer = str(existingRow, "expected_producer");
-      const parsed: unknown = JSON.parse(str(existingRow, "required_checks_json") || "[]");
-      const existingChecks = Array.isArray(parsed)
-        ? parsed.filter((item): item is string => typeof item === "string")
-        : [];
-      const shrunk = existingChecks.some((check) => !valid.requiredChecks.includes(check));
-      if (existingProducer !== valid.expectedProducer || shrunk) {
-        throw new Error(
-          `SCENARIO_CONTRACT_LOCKED: cannot change expectedProducer or shrink requiredChecks for "${valid.scenarioId}" without AuthorityPort approval`,
-        );
+    runTx(db, () => {
+      const existingRow = db
+        .prepare(
+          `SELECT expected_producer, required_checks_json FROM belay_acceptance_scenarios
+           WHERE session_id = ? AND scenario_id = ?`,
+        )
+        .get(valid.sessionId, valid.scenarioId) as Row | undefined;
+      if (existingRow && options.authorityGranted !== true) {
+        const existingProducer = str(existingRow, "expected_producer");
+        const existingChecks = parseJsonStringArray(str(existingRow, "required_checks_json"));
+        const shrunk = existingChecks.some((check) => !valid.requiredChecks.includes(check));
+        if (existingProducer !== valid.expectedProducer || shrunk) {
+          throw new Error(
+            `SCENARIO_CONTRACT_LOCKED: cannot change expectedProducer or shrink requiredChecks for "${valid.scenarioId}" without AuthorityPort approval`,
+          );
+        }
       }
-    }
-    db.prepare(
-      `INSERT INTO belay_acceptance_scenarios
-         (session_id, scenario_id, repo_path, title, expected_producer, required_checks_json, verdict, last_receipt_digest, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(session_id, scenario_id) DO UPDATE SET
-         title = excluded.title,
-         expected_producer = excluded.expected_producer,
-         required_checks_json = excluded.required_checks_json,
-         verdict = excluded.verdict,
-         last_receipt_digest = excluded.last_receipt_digest,
-         updated_at = excluded.updated_at`,
-    ).run(
-      valid.sessionId,
-      valid.scenarioId,
-      valid.repoPath,
-      valid.title,
-      valid.expectedProducer,
-      JSON.stringify(valid.requiredChecks),
-      valid.verdict,
-      valid.lastReceiptDigest,
-      valid.updatedAt,
-    );
+      db.prepare(
+        `INSERT INTO belay_acceptance_scenarios
+           (session_id, scenario_id, repo_path, title, expected_producer, required_checks_json, verdict, last_receipt_digest, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, scenario_id) DO UPDATE SET
+           title = excluded.title,
+           expected_producer = excluded.expected_producer,
+           required_checks_json = excluded.required_checks_json,
+           verdict = excluded.verdict,
+           last_receipt_digest = excluded.last_receipt_digest,
+           updated_at = excluded.updated_at`,
+      ).run(
+        valid.sessionId,
+        valid.scenarioId,
+        valid.repoPath,
+        valid.title,
+        valid.expectedProducer,
+        JSON.stringify(valid.requiredChecks),
+        valid.verdict,
+        valid.lastReceiptDigest,
+        valid.updatedAt,
+      );
+    });
+  }
+
+  function getScenario(sessionId: string, scenarioId: string): AcceptanceScenario | null {
+    const row = db
+      .prepare(`SELECT * FROM belay_acceptance_scenarios WHERE session_id = ? AND scenario_id = ?`)
+      .get(sessionId, scenarioId);
+    return row ? mapScenario(row as Row) : null;
   }
 
   function listScenarios(sessionId?: string): AcceptanceScenario[] {
@@ -370,12 +389,22 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     );
   }
 
+  function listEvents(sessionId: string, limit = 100): StoredEventRecord[] {
+    const n = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const sql = `SELECT * FROM belay_events WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`;
+    return (db.prepare(sql).all(sessionId, n) as Row[]).map(mapEvent);
+  }
+
   return {
     init,
     putSession,
     getSessionById,
     getLatestSession,
+    listSessions,
+    updateSessionStatus,
+    updateSessionCheckpoint,
     putScenario,
+    getScenario,
     listScenarios,
     recordReceiptAndVerdict,
     updateScenarioVerdict,
@@ -385,6 +414,7 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     listDebts,
     resolveDebt,
     appendEvent,
+    listEvents,
   };
 }
 

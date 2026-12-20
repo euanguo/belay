@@ -202,6 +202,11 @@ describe("review snapshots, worktrees, checkpoints, repo-state & diffs", () => {
       assert.equal(parsedWt.status, "active");
 
       writeFileSync(path.join(wt.worktreePath, "feature.txt"), "from slice\n", "utf8");
+      await host.localCommit({
+        repoPath: wt.worktreePath,
+        message: "feat: slice commit",
+        paths: ["feature.txt"],
+      });
 
       // Advance main branch so expectedHeadSha becomes stale.
       writeFileSync(path.join(repo, "main-only.txt"), "advance\n", "utf8");

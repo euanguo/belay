@@ -24,7 +24,9 @@ const ALLOWED_GIT_SUBCOMMANDS = [
   "stash",
   "apply",
   "write-tree",
+  "commit-tree",
   "update-ref",
+  "for-each-ref",
   "merge",
   "merge-base",
   "config",
@@ -206,6 +208,7 @@ function buildScrubbedEnv(invocation: GitInvocation): Record<string, string> {
   }
   if (
     invocation.subcommand === "commit" ||
+    invocation.subcommand === "commit-tree" ||
     invocation.subcommand === "merge" ||
     invocation.subcommand === "stash"
   ) {

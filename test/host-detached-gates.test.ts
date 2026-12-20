@@ -124,7 +124,7 @@ describe("detached gate runner & host job manager", () => {
   it("enforces atomic O_EXCL .done.json so concurrent writers cannot overwrite terminal state", async () => {
     const dataDir = makeTempDir("belay-gate-oexcl-");
     try {
-      const jobId = "job_race_test_001";
+      const jobId = "job_0123456789abcdef01234567";
       const writers = Array.from({ length: 8 }, (_, idx) =>
         Promise.resolve().then(() =>
           createDoneExclusive(dataDir, jobId, {

@@ -1,6 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
+  existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -26,6 +30,9 @@ export const MAX_JOB_LOGS = 64;
 const HEARTBEAT_FRESH_MS = 15_000;
 const TERMINATE_GRACE_MS = 2_500;
 
+const VALID_JOB_ID_RE = /^job_[a-f0-9]{12,64}$/u;
+const TERMINAL_DONE_STATUSES = new Set<string>(["passed", "failed", "cancelled", "timed_out"]);
+
 export interface JobMeta {
   version: 1;
   jobId: string;
@@ -33,6 +40,7 @@ export interface JobMeta {
   repoPath: string;
   pid: number | null;
   pgid: number | null;
+  pgidStartTime?: string | null;
   startToken: string;
   startedAt: number;
   processStartTime: string | null;
@@ -41,6 +49,20 @@ export interface JobMeta {
   timeoutSec: number;
   finishedAt: number | null;
   timedOut: boolean;
+}
+
+interface JobPidFile {
+  readonly pid: number | null;
+  readonly processStartTime: string | null;
+}
+
+interface JobRuntimeFile {
+  readonly pid?: number | null;
+  readonly pgid?: number | null;
+  readonly pgidStartTime?: string | null;
+  readonly processStartTime?: string | null;
+  readonly finishedAt?: number | null;
+  readonly timedOut?: boolean;
 }
 
 export interface JobProgressFile {
@@ -71,6 +93,8 @@ export interface JobDone {
 export interface JobPaths {
   readonly jobsDir: string;
   readonly metaPath: string;
+  readonly pidPath: string;
+  readonly runtimePath: string;
   readonly progressPath: string;
   readonly donePath: string;
   readonly cancelPath: string;
@@ -82,10 +106,15 @@ export function defaultJobsDataDir(): string {
 }
 
 export function jobPaths(hostDataDir: string, jobId: string): JobPaths {
+  if (!VALID_JOB_ID_RE.test(jobId)) {
+    throw new Error(`INVALID_JOB_ID: ${jobId}`);
+  }
   const jobsDir = path.join(hostDataDir, "jobs");
   return {
     jobsDir,
     metaPath: path.join(jobsDir, `${jobId}.meta.json`),
+    pidPath: path.join(jobsDir, `${jobId}.pid.json`),
+    runtimePath: path.join(jobsDir, `${jobId}.runtime.json`),
     progressPath: path.join(jobsDir, `${jobId}.progress.json`),
     donePath: path.join(jobsDir, `${jobId}.done.json`),
     cancelPath: path.join(jobsDir, `${jobId}.cancel`),
@@ -102,10 +131,38 @@ function readJson<T>(filePath: string): T | null {
 }
 
 export function readJobMeta(hostDataDir: string, jobId: string): JobMeta | null {
-  const value = readJson<JobMeta>(jobPaths(hostDataDir, jobId).metaPath);
-  return value !== null && typeof value === "object" && typeof value.jobId === "string"
-    ? value
-    : null;
+  const paths = jobPaths(hostDataDir, jobId);
+  const value = readJson<JobMeta>(paths.metaPath);
+  if (value === null || typeof value !== "object" || typeof value.jobId !== "string") {
+    return null;
+  }
+  const pidInfo = readJson<JobPidFile>(paths.pidPath);
+  const runtime = readJson<JobRuntimeFile>(paths.runtimePath);
+  return {
+    ...value,
+    pid: runtime?.pid !== undefined ? runtime.pid : (pidInfo?.pid ?? value.pid ?? null),
+    pgid: runtime?.pgid !== undefined ? runtime.pgid : (value.pgid ?? null),
+    pgidStartTime:
+      runtime?.pgidStartTime !== undefined ? runtime.pgidStartTime : (value.pgidStartTime ?? null),
+    processStartTime:
+      runtime?.processStartTime !== undefined
+        ? runtime.processStartTime
+        : (pidInfo?.processStartTime ?? value.processStartTime ?? null),
+    finishedAt: runtime?.finishedAt !== undefined ? runtime.finishedAt : (value.finishedAt ?? null),
+    timedOut: runtime?.timedOut !== undefined ? runtime.timedOut : Boolean(value.timedOut),
+  };
+}
+
+export function writeJobPid(
+  hostDataDir: string,
+  jobId: string,
+  pid: number | null,
+  processStartTime: string | null,
+): void {
+  const paths = jobPaths(hostDataDir, jobId);
+  mkdirSync(paths.jobsDir, { recursive: true });
+  const payload: JobPidFile = { pid, processStartTime };
+  writeFileAtomic(paths.pidPath, JSON.stringify(payload));
 }
 
 export function readJobProgress(hostDataDir: string, jobId: string): JobProgressFile | null {
@@ -115,9 +172,26 @@ export function readJobProgress(hostDataDir: string, jobId: string): JobProgress
     : null;
 }
 
+export function hasJobDoneFile(hostDataDir: string, jobId: string): boolean {
+  try {
+    lstatSync(jobPaths(hostDataDir, jobId).donePath);
+    return true;
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") return false;
+    return true;
+  }
+}
+
 export function readJobDone(hostDataDir: string, jobId: string): JobDone | null {
   const value = readJson<JobDone>(jobPaths(hostDataDir, jobId).donePath);
-  return value !== null && typeof value === "object" && typeof value.status === "string"
+  return value !== null &&
+    typeof value === "object" &&
+    typeof value.status === "string" &&
+    TERMINAL_DONE_STATUSES.has(value.status)
     ? value
     : null;
 }
@@ -135,16 +209,28 @@ export function writeJobProgress(hostDataDir: string, progress: JobProgressFile)
 }
 
 /**
- * Atomic `O_EXCL` (`wx`) terminal marker: the first writer wins permanently.
- * Concurrent finish/cancel writers can never overwrite an already-finalized `.done.json`.
+ * Atomic `O_EXCL` + hard-link terminal marker: writes the full JSON payload to a
+ * unique same-directory temp file (`wx`, mode `0600`), closes it, then publishes
+ * via `linkSync` so readers never observe truncated JSON and the first writer wins.
  */
 export function createDoneExclusive(hostDataDir: string, jobId: string, done: JobDone): boolean {
   const paths = jobPaths(hostDataDir, jobId);
   mkdirSync(paths.jobsDir, { recursive: true });
+  const tmpPath = path.join(
+    paths.jobsDir,
+    `.${jobId}.done.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  const buf = Buffer.from(JSON.stringify(done), "utf8");
   let fd: number | null = null;
   try {
-    fd = openSync(paths.donePath, "wx");
-    writeSync(fd, JSON.stringify(done));
+    fd = openSync(tmpPath, "wx", 0o600);
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    closeSync(fd);
+    fd = null;
+    linkSync(tmpPath, paths.donePath);
     return true;
   } catch {
     return false;
@@ -155,6 +241,11 @@ export function createDoneExclusive(hostDataDir: string, jobId: string, done: Jo
       } catch {
         /* best effort */
       }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* best effort */
     }
   }
 }
@@ -210,6 +301,9 @@ export function isJobIdentityTrusted(
   if (meta.processStartTime !== null) {
     return captureProcessStartTime(pid) === meta.processStartTime;
   }
+  if (process.platform !== "win32") {
+    return false;
+  }
   const heartbeatAt = progress?.heartbeatAt ?? meta.startedAt;
   return now - heartbeatAt <= HEARTBEAT_FRESH_MS;
 }
@@ -223,41 +317,44 @@ export function isJobProcessAlive(
   return meta.pid !== null && isPidAlive(meta.pid);
 }
 
-function signalTarget(target: number, signal: NodeJS.Signals): void {
-  if (target <= 0) return;
-  if (process.platform === "win32") {
-    try {
-      spawnSync("taskkill", ["/PID", String(target), "/T", "/F"], { stdio: "ignore" });
-    } catch {
-      /* best effort */
+function signalVerifiedRunner(meta: JobMeta, signal: NodeJS.Signals): void {
+  if (meta.pid !== null && meta.pid > 0) {
+    if (process.platform === "win32") {
+      try {
+        spawnSync("taskkill", ["/PID", String(meta.pid), "/T", "/F"], { stdio: "ignore" });
+      } catch {
+        /* best effort */
+      }
+      return;
     }
-    return;
+    try {
+      process.kill(meta.pid, signal);
+    } catch {
+      /* already exited */
+    }
   }
-  try {
-    process.kill(-target, signal);
-    return;
-  } catch {
-    /* fall through to direct pid */
-  }
-  try {
-    process.kill(target, signal);
-  } catch {
-    /* already exited */
+  if (
+    process.platform !== "win32" &&
+    meta.pgid !== null &&
+    meta.pgid > 0 &&
+    meta.pgidStartTime != null &&
+    captureProcessStartTime(meta.pgid) === meta.pgidStartTime
+  ) {
+    try {
+      process.kill(-meta.pgid, signal);
+    } catch {
+      /* already exited */
+    }
   }
 }
 
-/** Signals the active child process group and detached runner; escalates to SIGKILL. */
+/** Signals the verified runner PID (and verified child pgid if start time matches); escalates to SIGKILL. */
 export function terminateJobProcesses(meta: JobMeta): void {
-  const targets = [
-    ...new Set(
-      [meta.pgid, meta.pid].filter((pid): pid is number => typeof pid === "number" && pid > 0),
-    ),
-  ];
-  if (targets.length === 0) return;
-  for (const target of targets) signalTarget(target, "SIGTERM");
+  if (meta.pid === null || meta.pid <= 0) return;
+  signalVerifiedRunner(meta, "SIGTERM");
   if (process.platform === "win32") return;
   const timer = setTimeout(() => {
-    for (const target of targets) signalTarget(target, "SIGKILL");
+    signalVerifiedRunner(meta, "SIGKILL");
   }, TERMINATE_GRACE_MS);
   timer.unref();
 }
@@ -270,7 +367,14 @@ function mtimeOf(filePath: string): number {
   }
 }
 
-const JOB_SUFFIXES = [".meta.json", ".progress.json", ".done.json", ".cancel"] as const;
+const JOB_SUFFIXES = [
+  ".meta.json",
+  ".pid.json",
+  ".runtime.json",
+  ".progress.json",
+  ".done.json",
+  ".cancel",
+] as const;
 
 function stripJobSuffix(name: string): string | null {
   for (const suffix of JOB_SUFFIXES) {
@@ -289,20 +393,23 @@ export function pruneJobFiles(hostDataDir: string, keep = MAX_JOBS): void {
   } catch {
     return;
   }
-  const byJob = new Map<string, { mtime: number; files: string[] }>();
+  const byJob = new Map<string, { mtime: number; files: string[]; hasDone: boolean }>();
   for (const name of names) {
     if (name.startsWith(".")) continue;
     const jobId = stripJobSuffix(name);
     if (jobId === null) continue;
     const full = path.join(jobsDir, name);
-    const entry = byJob.get(jobId) ?? { mtime: 0, files: [] };
+    const entry = byJob.get(jobId) ?? { mtime: 0, files: [], hasDone: false };
     entry.mtime = Math.max(entry.mtime, mtimeOf(full));
     entry.files.push(full);
+    if (name.endsWith(".done.json")) entry.hasDone = true;
     byJob.set(jobId, entry);
   }
-  if (byJob.size <= keep) return;
-  const ordered = [...byJob.entries()].sort((a, b) => b[1].mtime - a[1].mtime);
-  for (const [, entry] of ordered.slice(keep)) {
+  const completed = [...byJob.entries()]
+    .filter(([, entry]) => entry.hasDone)
+    .sort((a, b) => b[1].mtime - a[1].mtime);
+  if (completed.length <= keep) return;
+  for (const [, entry] of completed.slice(keep)) {
     for (const file of entry.files) {
       try {
         unlinkSync(file);
@@ -315,14 +422,21 @@ export function pruneJobFiles(hostDataDir: string, keep = MAX_JOBS): void {
 
 export function pruneJobLogs(hostDataDir: string, keep = MAX_JOB_LOGS): void {
   const dir = path.join(hostDataDir, "job-logs");
+  const jobsDir = path.join(hostDataDir, "jobs");
   let names: string[];
   try {
     names = readdirSync(dir).filter((name) => name.endsWith(".log"));
   } catch {
     return;
   }
-  if (names.length <= keep) return;
-  const rows = names
+  const prunable = names.filter((name) => {
+    const jobId = name.slice(0, -".log".length);
+    const metaFile = path.join(jobsDir, `${jobId}.meta.json`);
+    const doneFile = path.join(jobsDir, `${jobId}.done.json`);
+    return !existsSync(metaFile) || existsSync(doneFile);
+  });
+  if (prunable.length <= keep) return;
+  const rows = prunable
     .map((name) => {
       const full = path.join(dir, name);
       return { full, mtime: mtimeOf(full) };

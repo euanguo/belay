@@ -44,6 +44,7 @@ async function resolveDiffBaseSha(
   cwd: string,
   base: DiffBaseSpec,
   hostDataDir: string,
+  explicitBaseSha?: string | null,
 ): Promise<string> {
   if (typeof base === "object") {
     return assertCommitExists(cwd, base.sha);
@@ -51,6 +52,9 @@ async function resolveDiffBaseSha(
   if (base === "head") {
     const head = await readHeadSha(cwd);
     return head ?? EMPTY_TREE_SHA;
+  }
+  if (base === "run_base" && explicitBaseSha !== undefined && explicitBaseSha !== null) {
+    return assertCommitExists(cwd, explicitBaseSha);
   }
   const anchors = readRepoAnchors(hostDataDir, cwd);
   const anchor = base === "run_base" ? anchors.baseSha : anchors.checkpointSha;
@@ -192,7 +196,7 @@ function buildFileSummaries(
 export async function readDiff(input: ReadDiffInput): Promise<ReadDiffResult> {
   const main = await resolveMainRepositoryRoot(input.repoPath);
   const hostDataDir = input.hostDataDir ?? main.belayDataDir;
-  const baseSha = await resolveDiffBaseSha(main.repoRoot, input.base, hostDataDir);
+  const baseSha = await resolveDiffBaseSha(main.repoRoot, input.base, hostDataDir, input.baseSha);
   const pathspec = buildPathspecArgs(input.scopes);
   const mode = input.mode ?? "inline";
   const maxStatChars = input.maxStatChars ?? DEFAULT_MAX_STAT_CHARS;

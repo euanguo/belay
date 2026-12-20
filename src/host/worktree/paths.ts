@@ -1,11 +1,15 @@
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  unlinkSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -157,15 +161,60 @@ function readRegistry(hostDataDir: string): Record<string, string[]> {
   }
 }
 
+function tryLstat(target: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(target);
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 export function registerWorkspaceRoot(
   hostDataDir: string,
   kind: WorkspaceKind,
   root: string,
 ): void {
-  const data = readRegistry(hostDataDir);
-  const resolved = tryRealpath(root);
-  data[kind] = [...new Set([...(data[kind] ?? []), resolved])].slice(-MAX_REGISTERED_ROOTS);
-  writeFileAtomic(rootRegistryPath(hostDataDir), `${JSON.stringify(data)}\n`, { mode: 0o600 });
+  const registryPath = rootRegistryPath(hostDataDir);
+  mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 });
+  const lockPath = `${registryPath}.lock`;
+  let lockFd: number | null = null;
+  const deadline = Date.now() + 2_000;
+  while (lockFd === null) {
+    try {
+      lockFd = openSync(lockPath, "wx", 0o600);
+    } catch {
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 10_000) unlinkSync(lockPath);
+      } catch {
+        /* ignore */
+      }
+      if (Date.now() >= deadline) break;
+    }
+  }
+  try {
+    const data = readRegistry(hostDataDir);
+    const resolved = tryRealpath(root);
+    data[kind] = [...new Set([...(data[kind] ?? []), resolved])].slice(-MAX_REGISTERED_ROOTS);
+    writeFileAtomic(registryPath, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+  } finally {
+    if (lockFd !== null) {
+      try {
+        closeSync(lockFd);
+      } catch {
+        /* best effort */
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
 }
 
 export function knownWorkspaceRoots(hostDataDir: string, kind: WorkspaceKind): string[] {
@@ -201,11 +250,9 @@ export function assertContainedNonSymlinkPath(input: {
   const roots = knownWorkspaceRoots(input.hostDataDir, input.kind);
   const absCandidate = path.resolve(input.candidate);
 
-  if (existsSync(absCandidate)) {
-    const stat = lstatSync(absCandidate);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`${input.errorPrefix}_SYMLINK_ESCAPE: refusing symlink ${absCandidate}`);
-    }
+  const absStat = tryLstat(absCandidate);
+  if (absStat?.isSymbolicLink()) {
+    throw new Error(`${input.errorPrefix}_SYMLINK_ESCAPE: refusing symlink ${absCandidate}`);
   }
 
   for (const root of roots) {
@@ -227,7 +274,7 @@ export function assertContainedNonSymlinkPath(input: {
     let cursor = realRoot;
     for (const part of parts) {
       cursor = path.join(cursor, part);
-      if (existsSync(cursor) && lstatSync(cursor).isSymbolicLink()) {
+      if (tryLstat(cursor)?.isSymbolicLink()) {
         throw new Error(`${input.errorPrefix}_SYMLINK_ESCAPE: symlink segment ${cursor}`);
       }
     }

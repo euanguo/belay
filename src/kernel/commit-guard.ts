@@ -28,7 +28,7 @@ const MIN_JUSTIFICATION_LEN = 8;
 
 export interface CommitJustification {
   readonly ruleId: AntiGoodhartRuleId;
-  readonly path?: string;
+  readonly path: string;
   readonly reason: string;
 }
 
@@ -86,8 +86,8 @@ function findMatchingJustification(
   return justifications.find((entry) => {
     if (entry.ruleId !== finding.ruleId) return false;
     if (entry.reason.trim().length < MIN_JUSTIFICATION_LEN) return false;
-    if (entry.path === undefined) return true;
-    return normalizePath(entry.path) === findingPath;
+    const entryPath = normalizePath(entry.path);
+    return entryPath.length > 0 && entryPath === findingPath;
   });
 }
 

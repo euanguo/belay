@@ -79,6 +79,7 @@ export interface PruneReviewSnapshotsInput {
   readonly maxAgeMs: number;
   readonly activeRoundIds: readonly string[];
   readonly hostDataDir?: string;
+  readonly repoPath?: string;
 }
 
 export interface CreateWorktreeInput {
@@ -148,6 +149,7 @@ export type DiffBaseSpec =
 export interface ReadDiffInput {
   readonly repoPath: string;
   readonly base: DiffBaseSpec;
+  readonly baseSha?: string | null;
   readonly mode?: DiffMode;
   readonly scopes?: readonly string[];
   readonly maxPatchChars?: number;
@@ -185,6 +187,11 @@ export interface EvaluateAntiGoodhartPortInput {
  */
 export interface HostPort {
   captureFingerprint(input: { readonly repoPath: string }): Promise<ArtifactFingerprint>;
+  readCurrentBranch(input: { readonly repoPath: string }): Promise<string | null>;
+  loadTrustedConfig(input: {
+    readonly repoPath: string;
+    readonly baseRef?: string | null;
+  }): Promise<{ readonly config: BelayConfig; readonly dirty: boolean }>;
   evaluateAntiGoodhart(input: EvaluateAntiGoodhartPortInput): Promise<AntiGoodhartReport>;
   listSkills(input: {
     readonly repoPath: string;

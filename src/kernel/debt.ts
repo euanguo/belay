@@ -5,11 +5,85 @@ export const NON_DEFERRABLE_VIOLATIONS = [
   "protected_path",
   "test_skipped",
   "test_only",
+  "test_deleted",
   "frozen_sibling_modified",
   "frozen_sibling_deleted",
 ] as const;
 
 export const DEFAULT_MAX_DEFERRED_DEBT_PER_BRANCH = 3;
+
+/** Pure POSIX repo-relative path normalizer (zero `node:*` imports). */
+export function normalizeDebtScopePath(rawPath: string): string {
+  if (rawPath.includes("\0")) {
+    throw new Error("Path contains forbidden NUL byte");
+  }
+  const slashed = rawPath.replaceAll("\\", "/").trim();
+  if (slashed.length === 0) return "";
+  const isAbs = slashed.startsWith("/");
+  const segments = slashed.split("/");
+  const stack: string[] = [];
+  for (const seg of segments) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(seg);
+  }
+  const joined = `${isAbs ? "/" : ""}${stack.join("/")}`;
+  return joined === "." ? "" : joined;
+}
+
+function tryNormalizeDebtPath(raw: string): string | null {
+  try {
+    const normalized = normalizeDebtScopePath(raw);
+    return normalized.length > 0 ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface DebtScopeCandidates {
+  readonly trimmed: string;
+  readonly rulePrefix: string | null;
+  readonly pathCandidates: ReadonlySet<string>;
+}
+
+/**
+ * Extracts canonical candidates from a debt `scopeRef`:
+ * handles whitespace trimming, `./` and `\` path normalization,
+ * trailing `:line[:col]`, and `ruleId:path[:line[:col]]`.
+ */
+export function buildDebtScopeCandidates(scopeRef: string): DebtScopeCandidates {
+  const trimmed = scopeRef.trim();
+  const pathCandidates = new Set<string>();
+  const addWithOptionalLine = (candidate: string): void => {
+    const direct = tryNormalizeDebtPath(candidate);
+    if (direct !== null) pathCandidates.add(direct);
+    const locMatch = /^(.*?):(\d+)(?::(\d+))?$/u.exec(candidate);
+    if (locMatch?.[1] !== undefined) {
+      const stripped = tryNormalizeDebtPath(locMatch[1]);
+      if (stripped !== null) pathCandidates.add(stripped);
+    }
+  };
+  addWithOptionalLine(trimmed);
+
+  let rulePrefix: string | null = null;
+  const firstColon = trimmed.indexOf(":");
+  if (firstColon > 0) {
+    const prefix = trimmed.slice(0, firstColon).trim();
+    const rest = trimmed.slice(firstColon + 1).trim();
+    if (prefix.length > 0 && !/^\d+$/u.test(rest)) {
+      rulePrefix = prefix;
+      if (rest.length > 0) addWithOptionalLine(rest);
+    }
+  }
+  return { trimmed, rulePrefix, pathCandidates };
+}
 
 export function assertDeferrable(input: {
   readonly severity?: FindingSeverity;

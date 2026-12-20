@@ -2,6 +2,7 @@ import type { GateStatus, HostJobProgress } from "../../domain/index.ts";
 import type { HostJobSnapshot } from "../../ports/index.ts";
 import {
   createDoneExclusive,
+  hasJobDoneFile,
   isJobProcessAlive,
   type JobDone,
   type JobMeta,
@@ -63,6 +64,22 @@ function buildJobSnapshot(
     commandResults: [...commandResults],
     ...(logPath !== null && logPath.length > 0 ? { logPath } : {}),
     ...(finishedAt !== undefined ? { finishedAt } : {}),
+  };
+}
+
+function buildCorruptDone(jobId: string, meta: JobMeta | null, now: number): JobDone {
+  return {
+    version: 1,
+    jobId,
+    ledgerId: meta?.ledgerId ?? "",
+    status: "failed",
+    exitCode: null,
+    timedOut: false,
+    startedAt: meta?.startedAt ?? null,
+    finishedAt: now,
+    outputTail: "[corrupt .done.json marker]",
+    logPath: meta?.logPath ?? null,
+    commandResults: [],
   };
 }
 
@@ -186,6 +203,10 @@ export class JobWatcherRegistry {
       this.finish(entry, done, meta, progress, now);
       return;
     }
+    if (hasJobDoneFile(entry.dataDir, jobId)) {
+      this.finish(entry, buildCorruptDone(jobId, meta, now), meta, progress, now);
+      return;
+    }
     if (meta === null) {
       const synthetic: JobMeta = {
         version: 1,
@@ -246,6 +267,15 @@ export class JobWatcherRegistry {
     if (done !== null) {
       this.stop(input.jobId);
       return buildJobSnapshot(input.jobId, done, meta, progress);
+    }
+    if (hasJobDoneFile(input.dataDir, input.jobId)) {
+      this.stop(input.jobId);
+      return buildJobSnapshot(
+        input.jobId,
+        buildCorruptDone(input.jobId, meta, now),
+        meta,
+        progress,
+      );
     }
     if (meta === null) {
       if (!this.watched.has(input.jobId)) {
