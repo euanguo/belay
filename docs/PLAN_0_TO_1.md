@@ -1,6 +1,6 @@
 # Belay 0→1 Master Execution Plan & Spec
 
-- **Status**: **Final v2 — Ready for `poteto flow`** (post-independent adversarial Spec Review; all 5 P0, 7 P1, 3 P2, and 2 P3 findings closed)
+- **Status**: **0→1 Complete (Waves 0–3 landed & verified)** — Wave 4 (optional thin BB adapter) remains future post-dogfood work
 - **Baseline**: Wave 0 greenfield scaffold + Day 1 chassis + Wave 0 security/schema fixes (`npm run check` green)
 - **License / Packaging**: MIT, `@euanguo/belay`, `node >= 22.16`, compiled `dist/{cli,mcp,loop}/index.js`
 - **Single Source of Truth**: Wire schemas, `BelayConfigSchema`, and CLI/Hook contracts live in [docs/MCP_AND_CLI_CONTRACT.md](MCP_AND_CLI_CONTRACT.md). Dependency choices live in [docs/BUILD_VS_BUY.md](BUILD_VS_BUY.md).
@@ -85,10 +85,10 @@
 | Wave | Goal | New Deps | Prod Files | Status |
 | --- | --- | --- | ---: | --- |
 | **Wave 0** | Greenfield scaffold + Day 1 chassis + composite PK `(session_id, scenario_id)` + `ignoredDigest` + `baseSha`/`checkpointSha` + `busy_timeout` + `canonicalJson` | `zod`, `typescript`, `@biomejs/biome`, `dependency-cruiser`, `knip`, `fast-check` | 21 | **Done** |
-| **Wave 1** | Shared support (`fs-safe`, `hash`, `scope`), `BelayConfigSchema`, `run-git`, `inspect`, `fingerprint`, `resolveMainRepositoryRoot`, `@ast-grep/napi` scanner, `parseDiffNormalized` Anti-Goodhart, `agentskills.io` L1–L3 scanner, Ed25519 receipt signing (`~/.config/belay/`), modular `commander` CLI | `commander`, `execa`, `parse-diff`, `picomatch`, `yaml`; optional: `@ast-grep/napi` | ~15 | Next |
-| **Wave 2A** | Host/Kernel physics + Core services (`SpillPort`, extended `HostPort`, `detached-*`, `review-snapshot`, `commit-checkpoint`, `read-diff`, `finding-reducer`, `commit-guard`, split `store-*`, `gate/review/workspace` services w/ `finish` guards & `expectedHeadSha`) | *(none)* | ~16 | Pending |
-| **Wave 2B** | `@modelcontextprotocol/sdk` stdio MCP Server (`dist/mcp/index.js`, `nonce_hash` + `0600`/stdin seat token), Agent Hooks (`pre-edit`/`post-edit`/`pre-commit`), Local `AuthorityPort`, CLI commands (`gate`/`review`/`workspace`), `knip` + `bin` wiring | `@modelcontextprotocol/sdk` | ~8 | Pending |
-| **Wave 3** | Minimal Mode B Fresh-Context Loop (`dist/loop/index.js`), `CircuitBreaker` (`seenProgressDigests` + normalized error/progress), `proper-lockfile` + `@types/proper-lockfile` + repo/session lease, `subprocess-verifier`, real non-BB dogfood run | `proper-lockfile`; dev: `@types/proper-lockfile` | ~5–8 | Pending |
+| **Wave 1** | Shared support (`fs-safe`, `hash`, `scope`), `BelayConfigSchema`, `run-git`, `inspect`, `fingerprint`, `resolveMainRepositoryRoot`, `@ast-grep/napi` scanner, `parseDiffNormalized` Anti-Goodhart, `agentskills.io` L1–L3 scanner, Ed25519 receipt signing (`~/.config/belay/`), modular `commander` CLI | `commander`, `execa`, `parse-diff`, `picomatch`, `yaml`; optional: `@ast-grep/napi` | ~15 | **Done** |
+| **Wave 2A** | Host/Kernel physics + Core services (`SpillPort`, extended `HostPort`, `detached-*`, `review-snapshot`, `commit-checkpoint`, `read-diff`, `finding-reducer`, `commit-guard`, split `store-*`, `gate/review/workspace` services w/ `finish` guards & `expectedHeadSha`) | *(none)* | ~16 | **Done** |
+| **Wave 2B** | `@modelcontextprotocol/sdk` stdio MCP Server (`dist/mcp/index.js`, `nonce_hash` + `0600`/stdin seat token), Agent Hooks (`pre-edit`/`post-edit`/`pre-commit`), Local `AuthorityPort`, CLI commands (`gate`/`review`/`workspace`), `knip` + `bin` wiring | `@modelcontextprotocol/sdk` | ~8 | **Done** |
+| **Wave 3** | Minimal Mode B Fresh-Context Loop (`dist/loop/index.js`), `CircuitBreaker` (`seenProgressDigests` + normalized error/progress), `proper-lockfile` + `@types/proper-lockfile` + repo/session lease, `subprocess-verifier`, real non-BB dogfood run | `proper-lockfile`; dev: `@types/proper-lockfile` | ~5–8 | **Done** |
 | **Wave 4** | *(Optional, post-dogfood)* Thin BB plugin (`euanguo-plugins/plugins/belay/`, new ID + fresh `data.db`); `host.ts` shells out to local `belay audit --json` (**excludes native `@ast-grep/napi` from `esbuild` bundle!**) | `@get-bb/plugin-sdk` (BB side) | ~12–18 (BB repo) | Future |
 
 ---

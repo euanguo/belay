@@ -62,7 +62,7 @@ JSON on `stdin`, JSON on `stdout`, zero warning noise on `stderr`/`stdout` on su
 ## 4. Entrypoints & CLI Surface (`dist/{cli,mcp,loop}/index.js`)
 
 - `package.json#bin`: `belay` → `dist/cli/index.js`, `belay-mcp` → `dist/mcp/index.js`, `belay-loop` → `dist/loop/index.js`.
-- **Wave 0 (done)**: `init`, `status`, `scenario add|list`, `debt add|list|resolve`, `promote-check`, `doctor`. *(Wave 1 hardens `debt resolve` to verify real `PASS` evidence or `AuthorityPort`.)*
-- **Wave 1 (`commander`)**: `fingerprint`, `audit [--base <ref>] [--scope ...] [--strict-langs]`, `skill list|audit [path] [--strict]`, `accept run --scenario <id> --producer <id>`, `accept verify --scenario <id> --receipt <path>`, `keys init|list|add` (writes `~/.config/belay/trusted-keys.json`).
-- **Wave 2B**: `gate run|status|cancel`, `review start|status|cancel|findings|dispute`, `workspace ...`, `hook pre-edit|post-edit|pre-commit`.
-- **Wave 3**: `loop run [--max-iterations N]`, `loop status`, `loop reset-breaker` (requires `AuthorityPort`).
+- **Wave 0 (done)**: `init`, `status`, `scenario add|list`, `debt add|list|resolve`, `promote-check`, `doctor`.
+- **Wave 1 (done, `commander`)**: `fingerprint`, `audit [--base <ref>] [--scope ...] [--strict-langs]`, `skill list|audit [path] [--strict]`, `accept run --scenario <id> --producer <id>`, `accept verify --scenario <id> --receipt <path>`, `keys init|list|add` (writes `~/.config/belay/trusted-keys.json`), hardened `debt add`/`debt resolve`.
+- **Wave 2B (done)**: `gate run|status|cancel`, `review start|status|cancel|findings|dispute`, `workspace ...`, `hook pre-edit|post-edit|pre-commit`.
+- **Wave 3 (done)**: `loop run [--max-iterations N]`, `loop status`, `loop reset-breaker` (requires `AuthorityPort`).
