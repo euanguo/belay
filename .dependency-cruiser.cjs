@@ -59,6 +59,13 @@ module.exports = {
       to: { path: "^(?:node:sqlite|better-sqlite3)" },
     },
     {
+      name: "ast-grep-host-ast-only",
+      severity: "error",
+      comment: "@ast-grep/napi lives strictly inside src/host/ast/.",
+      from: { pathNot: "^src/host/ast/" },
+      to: { path: "^(?:node_modules/)?@ast-grep/" },
+    },
+    {
       name: "no-src-importing-test",
       severity: "error",
       from: { path: "^src/" },

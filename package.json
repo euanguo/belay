@@ -25,11 +25,15 @@
     "LICENSE"
   ],
   "dependencies": {
+    "execa": "^10.2.1",
+    "picomatch": "^4.0.7",
+    "yaml": "^2.9.1",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
     "@types/node": "^22.15.0",
+    "@types/picomatch": "^4.0.3",
     "dependency-cruiser": "^18.9.1",
     "fast-check": "^5.0.1",
     "knip": "^6.57.0",
