@@ -54,11 +54,11 @@ export const ResolvedSkillBundleSchema = z.strictObject({
   rootDir: z.string().trim().min(1).max(4096),
   entryPath: z.string().trim().min(1).max(4096),
   frontmatter: SkillFrontmatterSchema,
-  body: z.string().max(64_000),
-  assets: z.array(SkillAssetRefSchema).max(256),
+  body: z.string().max(2_000_000),
+  assets: z.array(SkillAssetRefSchema).max(1_000),
   /** Full directory tree SHA-256 (covers SKILL.md + references/ + scripts/ + assets/). */
   contentSha256: Sha256HexSchema,
   source: z.enum(["repo_agents", "global_agents", "lockfile", "host_registry", "builtin"]),
-  auditFindings: z.array(SkillAuditFindingSchema).max(128),
+  auditFindings: z.array(SkillAuditFindingSchema).max(1_000),
 });
 export type ResolvedSkillBundle = z.infer<typeof ResolvedSkillBundleSchema>;

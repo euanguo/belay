@@ -25,9 +25,9 @@ Recorded before Wave 1 so Belay adopts mature permissive-licensed OSS libraries 
 | Unified diff hunk parser | `parse-diff` (or `diff`) | 0.14.0 / 9.0.0 | MIT / BSD-3-Clause | 2026-11-21 | Replaces hand-rolled `@@ -old,+new @@` state machine |
 | Multi-language code parsing | **`@ast-grep/napi`（已锁定）** | 0.51.4 | MIT | 2026-12-13 | Locked in `src/host/` as `optionalDependencies` (prebuilt N-API binaries, zero `node-gyp`, built-in JS/TS/TSX/HTML/CSS; Rust/Go/Python lang packs loaded on demand). Replaces 488L hand-rolled `code-lexer.ts` with declarative AST rules and fast short-lived CLI/Hook cold start. |
 | Subprocess / timeout / kill | `execa` | 10.2.1 | MIT | 2026-10-23 | Modern cross-platform timeout, abort signal & process cleanup (`tree-kill` 1.2.2 stopped in 2023-07) |
-| Cross-process lease lock | `proper-lockfile` | 4.1.2 | MIT | 2025-12-06 | Pairs cleanly with SQLite `BEGIN IMMEDIATE` for Mode B exclusive lease |
+| Cross-process lease lock | `proper-lockfile` + `@types/proper-lockfile` | 4.1.2 / 4.1.4 | MIT | 2025-12-06 | Pairs cleanly with SQLite `BEGIN IMMEDIATE` for Mode B exclusive lease |
 | Git operations | Thin `run-git` wrapper over `execa` | — | — | — | **Build intentionally** (~100L): enforces physical `git push` block, `--no-verify`, empty `core.hooksPath`, and temp `GIT_INDEX_FILE` better than `simple-git` |
-| Architecture boundaries | `dependency-cruiser` | 18.9.1 | MIT | 2026-12-08 | Real TS import graph + cycle detection (replaces hand-rolled line-regex `check-boundaries.mjs`!) |
+| Architecture boundaries | `dependency-cruiser` | 18.9.1 | MIT | 2026-12-08 | Real TS import graph + cycle detection (replaced hand-rolled line-regex scanner) |
 | Dead files/exports/deps | `knip` | 6.57.0 | ISC | 2026-12-19 | Zero dead-code accumulation from Day 1 |
 | Property-based testing | `fast-check` | 5.0.1 | MIT | 2026-12-17 | Exhaustively tests receipt/debt/glob/path invariants from Day 1 |
 | Lint & format | `@biomejs/biome` | 2.6.11 | MIT / Apache-2.0 | 2026 | Enforces `noNonNullAssertion`, `noExplicitAny`, `noEmptyBlockStatements`, `noNestedTernary` as errors from Day 1 |
@@ -42,4 +42,4 @@ Recorded before Wave 1 so Belay adopts mature permissive-licensed OSS libraries 
 6. Single source of truth for schemas (Zod derives validation, MCP tool schema, and CLI input — never duplicate handwritten interfaces).
 7. `scripts/check-structure.mjs` enforces `<= 500` lines per production file with zero exemptions.
 8. Dual SQLite driver contract test (`node:sqlite` + `bigint` `changes` mock) keeping `src/core/` 100% driver-agnostic.
-9. Selective hard-physics porting narrowed further: prefer `web-tree-sitter` / `@ast-grep/napi` + `parse-diff` + `picomatch` + `execa` over hand-rolled `code-lexer.ts` / `scope-glob.ts` / `anti-goodhart-diff.ts`; only port the genuinely unique domain bits (`run-git` push-block + `detached-runner` `O_EXCL`/PID identity + `review-snapshot` symlink-safe stash + `finding-reducer`).
+9. Selective hard-physics porting narrowed strictly to unique domain logic: **`@ast-grep/napi` + `parse-diff` (wrapped by `parseDiffNormalized` to handle CRLF, `rename from`/`to`, and `\ No newline`) + `picomatch` + `execa`** replace `code-lexer.ts` / `scope-glob.ts` / `anti-goodhart-diff.ts` / `symbol-anchor.ts`; only port `detached-runner` (`O_EXCL`/PID identity), `review-snapshot` (symlink-safe stash), `finding-reducer`, and `commit-checkpoint`/`read-diff`.

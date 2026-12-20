@@ -19,6 +19,7 @@ export function openLocalSqlite(dbPath: string): LocalSqliteHandle {
   }
   const raw = new DatabaseSync(dbPath);
   raw.exec("PRAGMA foreign_keys = ON;");
+  raw.exec("PRAGMA busy_timeout = 5000;");
   if (dbPath !== ":memory:") {
     raw.exec("PRAGMA journal_mode = WAL;");
   }

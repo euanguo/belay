@@ -6,14 +6,16 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
     target_branch TEXT NOT NULL,
     title TEXT NOT NULL,
     status TEXT NOT NULL,
+    base_sha TEXT,
+    checkpoint_sha TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_belay_sessions_repo_branch
    ON belay_sessions(repo_path, target_branch, updated_at DESC)`,
   `CREATE TABLE IF NOT EXISTS belay_acceptance_scenarios (
-    scenario_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
+    scenario_id TEXT NOT NULL,
     repo_path TEXT NOT NULL,
     title TEXT NOT NULL,
     expected_producer TEXT NOT NULL,
@@ -21,12 +23,14 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
     verdict TEXT NOT NULL DEFAULT 'BLOCKED',
     last_receipt_digest TEXT,
     updated_at INTEGER NOT NULL,
+    PRIMARY KEY(session_id, scenario_id),
     FOREIGN KEY(session_id) REFERENCES belay_sessions(session_id) ON DELETE CASCADE
   )`,
   `CREATE INDEX IF NOT EXISTS idx_belay_scenarios_session
    ON belay_acceptance_scenarios(session_id)`,
   `CREATE TABLE IF NOT EXISTS belay_evidence_receipts (
     receipt_digest TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     scenario_id TEXT NOT NULL,
     producer TEXT NOT NULL,
     candidate_sha TEXT NOT NULL,
@@ -38,7 +42,7 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_belay_receipts_scenario
-   ON belay_evidence_receipts(scenario_id, created_at DESC)`,
+   ON belay_evidence_receipts(session_id, scenario_id, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS belay_debt_ledger (
     debt_id TEXT PRIMARY KEY,
     repo_path TEXT NOT NULL,

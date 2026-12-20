@@ -63,6 +63,8 @@ function mapSession(row: Row): SessionRecord {
     targetBranch: str(row, "target_branch"),
     title: str(row, "title"),
     status: str(row, "status"),
+    baseSha: nstr(row, "base_sha"),
+    checkpointSha: nstr(row, "checkpoint_sha"),
     createdAt: num(row, "created_at"),
     updatedAt: num(row, "updated_at"),
   });
@@ -107,12 +109,14 @@ export function createBelayLedger(db: SqlDatabaseLike) {
   function putSession(session: SessionRecord): void {
     const valid = SessionRecordSchema.parse(session);
     db.prepare(
-      `INSERT INTO belay_sessions (session_id, repo_path, target_branch, title, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO belay_sessions (session_id, repo_path, target_branch, title, status, base_sha, checkpoint_sha, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session_id) DO UPDATE SET
          target_branch = excluded.target_branch,
          title = excluded.title,
          status = excluded.status,
+         base_sha = excluded.base_sha,
+         checkpoint_sha = excluded.checkpoint_sha,
          updated_at = excluded.updated_at`,
     ).run(
       valid.sessionId,
@@ -120,6 +124,8 @@ export function createBelayLedger(db: SqlDatabaseLike) {
       valid.targetBranch,
       valid.title,
       valid.status,
+      valid.baseSha,
+      valid.checkpointSha,
       valid.createdAt,
       valid.updatedAt,
     );
@@ -136,13 +142,35 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     return row ? mapSession(row as Row) : null;
   }
 
-  function putScenario(scenario: AcceptanceScenario): void {
+  function putScenario(
+    scenario: AcceptanceScenario,
+    options: { readonly authorityGranted?: boolean } = {},
+  ): void {
     const valid = AcceptanceScenarioSchema.parse(scenario);
+    const existingRow = db
+      .prepare(
+        `SELECT expected_producer, required_checks_json FROM belay_acceptance_scenarios
+         WHERE session_id = ? AND scenario_id = ?`,
+      )
+      .get(valid.sessionId, valid.scenarioId) as Row | undefined;
+    if (existingRow && options.authorityGranted !== true) {
+      const existingProducer = str(existingRow, "expected_producer");
+      const parsed: unknown = JSON.parse(str(existingRow, "required_checks_json") || "[]");
+      const existingChecks = Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === "string")
+        : [];
+      const shrunk = existingChecks.some((check) => !valid.requiredChecks.includes(check));
+      if (existingProducer !== valid.expectedProducer || shrunk) {
+        throw new Error(
+          `SCENARIO_CONTRACT_LOCKED: cannot change expectedProducer or shrink requiredChecks for "${valid.scenarioId}" without AuthorityPort approval`,
+        );
+      }
+    }
     db.prepare(
       `INSERT INTO belay_acceptance_scenarios
-         (scenario_id, session_id, repo_path, title, expected_producer, required_checks_json, verdict, last_receipt_digest, updated_at)
+         (session_id, scenario_id, repo_path, title, expected_producer, required_checks_json, verdict, last_receipt_digest, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(scenario_id) DO UPDATE SET
+       ON CONFLICT(session_id, scenario_id) DO UPDATE SET
          title = excluded.title,
          expected_producer = excluded.expected_producer,
          required_checks_json = excluded.required_checks_json,
@@ -150,8 +178,8 @@ export function createBelayLedger(db: SqlDatabaseLike) {
          last_receipt_digest = excluded.last_receipt_digest,
          updated_at = excluded.updated_at`,
     ).run(
-      valid.scenarioId,
       valid.sessionId,
+      valid.scenarioId,
       valid.repoPath,
       valid.title,
       valid.expectedProducer,
@@ -174,6 +202,7 @@ export function createBelayLedger(db: SqlDatabaseLike) {
   }
 
   function recordReceiptAndVerdict(input: {
+    readonly sessionId: string;
     readonly receiptDigest: string;
     readonly receipt: ExternalEvidenceReceipt;
     readonly verdict: AcceptanceVerdict;
@@ -182,10 +211,11 @@ export function createBelayLedger(db: SqlDatabaseLike) {
     runTx(db, () => {
       db.prepare(
         `INSERT OR IGNORE INTO belay_evidence_receipts
-           (receipt_digest, scenario_id, producer, candidate_sha, tree_fingerprint_digest, artifact_digest, control_passed, verdict, payload_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (receipt_digest, session_id, scenario_id, producer, candidate_sha, tree_fingerprint_digest, artifact_digest, control_passed, verdict, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         input.receiptDigest,
+        input.sessionId,
         input.receipt.scenarioId,
         input.receipt.producer,
         input.receipt.candidateSha,
@@ -199,8 +229,14 @@ export function createBelayLedger(db: SqlDatabaseLike) {
       db.prepare(
         `UPDATE belay_acceptance_scenarios
          SET verdict = ?, last_receipt_digest = ?, updated_at = ?
-         WHERE scenario_id = ?`,
-      ).run(input.verdict, input.receiptDigest, input.nowMs, input.receipt.scenarioId);
+         WHERE session_id = ? AND scenario_id = ?`,
+      ).run(
+        input.verdict,
+        input.receiptDigest,
+        input.nowMs,
+        input.sessionId,
+        input.receipt.scenarioId,
+      );
     });
   }
 

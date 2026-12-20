@@ -33,6 +33,7 @@ export const ArtifactFingerprintSchema = z.strictObject({
   treeSha: GitCommitShaSchema.nullable(),
   statusDigest: Sha256HexSchema,
   untrackedDigest: Sha256HexSchema,
+  ignoredDigest: Sha256HexSchema,
   gitMetaDigest: Sha256HexSchema,
   dirty: z.boolean(),
 });
@@ -99,6 +100,8 @@ export const SessionRecordSchema = z.strictObject({
   targetBranch: z.string().trim().min(1).max(200),
   title: z.string().trim().min(1).max(240),
   status: SessionStatusSchema,
+  baseSha: GitCommitShaSchema.nullable(),
+  checkpointSha: GitCommitShaSchema.nullable(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });

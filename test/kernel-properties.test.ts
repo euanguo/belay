@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import * as fc from "fast-check";
-import { assessExternalReceipt, evaluateBranchPromotion } from "../src/kernel/index.ts";
+import {
+  assessExternalReceipt,
+  canonicalJson,
+  evaluateBranchPromotion,
+} from "../src/kernel/index.ts";
 
 const HEX_CHARS = "0123456789abcdef";
 const hexArb = (len: number) =>
@@ -98,6 +102,16 @@ describe("property-based kernel invariants (fast-check)", () => {
           assert.equal(result.blockingDebtIds.length, expectedBlocking.length);
         },
       ),
+    );
+  });
+
+  it("canonicalJson is invariant to nested object key order", () => {
+    fc.assert(
+      fc.property(fc.boolean(), fc.integer(), fc.string(), (b, n, s) => {
+        const left = { z: b, a: { y: s, x: n }, arr: [{ d: 1, c: 2 }] };
+        const right = { arr: [{ c: 2, d: 1 }], a: { x: n, y: s }, z: b };
+        assert.equal(canonicalJson(left), canonicalJson(right));
+      }),
     );
   });
 });

@@ -111,6 +111,8 @@ function main(): void {
         targetBranch: branch,
         title,
         status: "active",
+        baseSha: null,
+        checkpointSha: null,
         createdAt: now,
         updatedAt: now,
       });

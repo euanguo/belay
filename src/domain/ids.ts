@@ -29,3 +29,15 @@ export const GitCommitShaSchema = z
   .trim()
   .regex(/^[a-f0-9]{7,64}$/iu, "expected git SHA hex");
 export type GitCommitSha = z.infer<typeof GitCommitShaSchema>;
+
+/** Rejects leading '-' (option injection) and '..' / control characters. */
+export const GitRefSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._/@-]*$/u, "invalid git ref")
+  .refine((ref) => !ref.includes("..") && !ref.includes("@{") && !ref.endsWith(".lock"), {
+    message: "unsafe git ref",
+  });
+export type GitRef = z.infer<typeof GitRefSchema>;

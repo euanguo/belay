@@ -13,6 +13,8 @@ function runLedgerContract(db: SqlDatabaseLike): void {
     targetBranch: "main",
     title: "Contract test",
     status: "active",
+    baseSha: null,
+    checkpointSha: null,
     createdAt: 10,
     updatedAt: 10,
   });
@@ -31,6 +33,7 @@ function runLedgerContract(db: SqlDatabaseLike): void {
   });
 
   ledger.recordReceiptAndVerdict({
+    sessionId: "ses_abc123",
     receiptDigest: "a".repeat(64),
     receipt: {
       scenarioId: "SCN-1",
@@ -47,6 +50,47 @@ function runLedgerContract(db: SqlDatabaseLike): void {
   });
 
   assert.equal(ledger.listScenarios("ses_abc123")[0]?.verdict, "PASS");
+
+  // Second session with identical scenarioId MUST NOT overwrite ses_abc123.
+  ledger.putSession({
+    sessionId: "ses_def456",
+    repoPath: "/repos/sample-app",
+    targetBranch: "main",
+    title: "Second session",
+    status: "active",
+    baseSha: null,
+    checkpointSha: null,
+    createdAt: 12,
+    updatedAt: 12,
+  });
+  ledger.putScenario({
+    scenarioId: "SCN-1",
+    sessionId: "ses_def456",
+    repoPath: "/repos/sample-app",
+    title: "Isolated second session",
+    expectedProducer: "smoke",
+    requiredChecks: ["ok", "extra"],
+    verdict: "BLOCKED",
+    lastReceiptDigest: null,
+    updatedAt: 12,
+  });
+  assert.equal(ledger.listScenarios("ses_abc123")[0]?.verdict, "PASS");
+  assert.equal(ledger.listScenarios("ses_def456")[0]?.verdict, "BLOCKED");
+  assert.throws(
+    () =>
+      ledger.putScenario({
+        scenarioId: "SCN-1",
+        sessionId: "ses_def456",
+        repoPath: "/repos/sample-app",
+        title: "Attempt shrink",
+        expectedProducer: "smoke",
+        requiredChecks: ["ok"],
+        verdict: "BLOCKED",
+        lastReceiptDigest: null,
+        updatedAt: 13,
+      }),
+    /SCENARIO_CONTRACT_LOCKED/u,
+  );
 
   ledger.putDebt({
     debtId: "dbt_abc123",

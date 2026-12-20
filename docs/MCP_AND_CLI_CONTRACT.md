@@ -1,0 +1,68 @@
+# Belay MCP, CLI, Config & Agent Hook Contract
+
+All LLM-facing outputs use compact `key: value` + TOON tabular rows (`<= 1,500` chars in `concise` mode; overflow written atomically via `SpillPort` to `<commonGitDir>/belay/spills/` returning a path handle). All inputs use `z.strictObject`. High-authority actions (`p0_waiver`, `policy_relaxation`, `global_policy_update`, `delivery_signoff`, `debt_waive`, `keys add`, `breaker reset`) are **structurally omitted** from agent/MCP schemas.
+
+## 1. Protected Repo Config: `.belay/config.json` (`BelayConfigSchema`)
+
+Default `protectedGlobs` always includes `.belay/**` (blocked by `hook pre-edit` and `audit`). Humans maintain this file; agents may read but never edit it.
+
+```ts
+{
+  protectedGlobs: string[],             // always merged with [".belay/**", ".git/**"]
+  protectedBranches: string[],          // e.g. ["main", "dev"]
+  maxDeferredDebtPerBranch: number,     // default 3
+  gates: { fast?: string[], milestone?: string[], holdout?: string[] },
+  producers: Record<string, {           // ONLY registered commands can run via accept_run
+    command: string[],                  // argv array (never shell string)
+    cwd?: string,
+    reportPath?: string,                // JSON file emitting { controlPassed, checks }
+    timeoutSec?: number,
+    artifactPath?: string               // ignored/outside tracked tree
+  }>,
+  verifierTemplates?: Record<string, {  // Wave 3 headless CLI templates
+    argv: string[],                     // placeholders: {{promptFile}}, {{sandboxPath}}, {{tokenFile}}
+    timeoutSec: number
+  }>
+}
+```
+
+## 2. MCP Tools (`dist/mcp/index.js`, `@modelcontextprotocol/sdk`, Wave 2B)
+
+Common optional fields on read tools: `format?: "concise" | "detailed"`, `sessionId?: SessionId`.
+
+| Tool | Role | `action` & Exact Required/Key Fields | Error Codes |
+| --- | --- | --- | --- |
+| `belay_session` | Parent / Worker | `init` (`title`, `targetBranch?`), `status` (), `list` (`limit?`), `finish` (`status: "completed" \| "paused" \| "abandoned"`, `summary?` — `"completed"` requires all scenarios `PASS`, 0 blocking findings, 0 open branch debts), `skills` (`op: "list" \| "audit"`, `dirPath?`) | `NO_SESSION`, `SCENARIOS_INCOMPLETE`, `OPEN_BLOCKING_FINDINGS`, `OPEN_BRANCH_DEBT` |
+| `belay_verify` | Parent / Worker | `audit` (`baseRef?`, `scopeGlobs?`, `strictLangs?`), `gate_run` (`tier: "fast" \| "milestone" \| "holdout"`, `waitSec?`, `force?`), `gate_status` (`ledgerId?`), `gate_cancel` (`ledgerId`), `scenario_add` (**Parent/CLI only** — `scenarioId`, `title`, `expectedProducer`, `requiredChecks`), `scenario_list` (), `accept_run` (`scenarioId`, `producerId` — **NO arbitrary command strings!**), `accept_verify` (`scenarioId`, `receiptPath` — verifies Ed25519 against `~/.config/belay/trusted-keys.json`) | `AST_ENGINE_UNAVAILABLE`, `AUDIT_INCOMPLETE`, `PRODUCER_NOT_REGISTERED`, `TREE_DRIFTED_DURING_RUN`, `MALFORMED_ACCEPT_OUTPUT`, `SCENARIO_CONTRACT_LOCKED`, `UNTRUSTED_RECEIPT_SOURCE` |
+| `belay_review` | Parent | `start` (`seats?`, `rubric?`, `isolationMode?: "snapshot" \| "inplace"`, `softTimeoutMin?`, `hardTimeoutMin?`), `status` (`roundId?`), `cancel` (`roundId`, `reason?`), `findings` (`status?`, `severity?`, `findingKey?`, `limit?`), `dispute` (`findingKey`, `reason` `>=8` chars) | `NO_SEAT_PROVIDER`, `READONLY_VIOLATION`, `DISPUTE_LIMIT_REACHED` |
+| `belay_workspace` | Parent / Worker | `fingerprint` (), `checkpoint` (`label?`), `rollback` (`targetSha?`), `worktree_create` (`label`, `baseRef?`), `worktree_list` (), `worktree_merge` (`worktreeId`, `message?`, `expectedHeadSha?`), `worktree_cleanup` (`worktreeId`, `deleteBranch?`, `force?`), `commit` (`message`, `paths?`, `expectedHeadSha?`, `justifications?`), `debt_add` (`kind`, `scopeRef`, `reason` — server derives `severity`/`violationRule` from live findings/audit!), `debt_list` (`onlyOpen?`) | `GIT_SUBCOMMAND_FORBIDDEN`, `SESSION_LEASE_HELD`, `STALE_HEAD`, `P0_NOT_DEFERRABLE`, `RULE_NOT_DEFERRABLE`, `DEBT_CAP_REACHED`, `OPEN_BRANCH_DEBT` |
+| `belay_submit_review` | Blind-review seats ONLY | Registered ONLY when `BELAY_SEAT_TOKEN` (or `0600` token file) matches `sha256(token) === belay_review_seats.nonce_hash` for a `running` seat; invalidated immediately after submit. Payload: `{ roundId, seatKey, verdict: "pass" \| "fail", summary, findings[], closures[] }` | `INVALID_SEAT_TOKEN`, `SEAT_NOT_RUNNING` |
+
+### Read-Only MCP Resources
+- `belay://status` — compact session anchor (`<= 1,500` chars).
+- `belay://scenarios` — flat acceptance scenarios & current `PASS | FAIL | BLOCKED` states.
+
+### `accept run` Structured Report Format
+Producer writes JSON to `reportPath` (or emits final stdout JSON line):
+```json
+{ "controlPassed": true, "checks": { "login": true, "persist": true } }
+```
+Missing/invalid JSON → `MALFORMED_ACCEPT_OUTPUT` (`BLOCKED`). `exitCode !== 0` → `FAIL`.
+
+## 3. Agent Hooks Protocol (`belay hook <event>`, Wave 2B)
+
+JSON on `stdin`, JSON on `stdout`, zero warning noise on `stderr`/`stdout` on success:
+
+| Event | Check | Output |
+| --- | --- | --- |
+| `pre-edit` | `protectedGlobs` (incl. `.belay/**`), active `scopeGlobs`, and repo/session lease contention | `{ decision: "allow" \| "deny", reason?: string }` |
+| `post-edit` | Single-file `@ast-grep/napi` scan (target `< 100 ms`) | `{ decision: "allow", warnings: AntiGoodhartFinding[] }` |
+| `pre-commit` | Full `audit` (scrubbed `GIT_*` env!) + open `(repoPath, targetBranch)` debt check | Exit `0` allow / Exit `1` deny with compact lines |
+
+## 4. Entrypoints & CLI Surface (`dist/{cli,mcp,loop}/index.js`)
+
+- `package.json#bin`: `belay` → `dist/cli/index.js`, `belay-mcp` → `dist/mcp/index.js`, `belay-loop` → `dist/loop/index.js`.
+- **Wave 0 (done)**: `init`, `status`, `scenario add|list`, `debt add|list|resolve`, `promote-check`, `doctor`. *(Wave 1 hardens `debt resolve` to verify real `PASS` evidence or `AuthorityPort`.)*
+- **Wave 1 (`commander`)**: `fingerprint`, `audit [--base <ref>] [--scope ...] [--strict-langs]`, `skill list|audit [path] [--strict]`, `accept run --scenario <id> --producer <id>`, `accept verify --scenario <id> --receipt <path>`, `keys init|list|add` (writes `~/.config/belay/trusted-keys.json`).
+- **Wave 2B**: `gate run|status|cancel`, `review start|status|cancel|findings|dispute`, `workspace ...`, `hook pre-edit|post-edit|pre-commit`.
+- **Wave 3**: `loop run [--max-iterations N]`, `loop status`, `loop reset-breaker` (requires `AuthorityPort`).
