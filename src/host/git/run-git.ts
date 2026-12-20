@@ -204,7 +204,11 @@ function buildScrubbedEnv(invocation: GitInvocation): Record<string, string> {
   if (invocation.gitIndexFile !== undefined) {
     env.GIT_INDEX_FILE = path.resolve(invocation.gitIndexFile);
   }
-  if (invocation.subcommand === "commit") {
+  if (
+    invocation.subcommand === "commit" ||
+    invocation.subcommand === "merge" ||
+    invocation.subcommand === "stash"
+  ) {
     const name = invocation.identity?.name ?? BELAY_BRANDING.commitIdentityName;
     const email = invocation.identity?.email ?? BELAY_BRANDING.commitIdentityEmail;
     env.GIT_AUTHOR_NAME = name;

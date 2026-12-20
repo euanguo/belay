@@ -18,6 +18,36 @@ export const DebtIdSchema = z
   .regex(/^dbt_[a-z0-9]{6,32}$/u, "expected dbt_<id>");
 export type DebtId = z.infer<typeof DebtIdSchema>;
 
+export const GateLedgerIdSchema = z
+  .string()
+  .trim()
+  .regex(/^gtl_[a-z0-9]{6,32}$/u, "expected gtl_<id>");
+export type GateLedgerId = z.infer<typeof GateLedgerIdSchema>;
+
+export const ReviewRoundIdSchema = z
+  .string()
+  .trim()
+  .regex(/^rvr_[a-z0-9]{6,32}$/u, "expected rvr_<id>");
+export type ReviewRoundId = z.infer<typeof ReviewRoundIdSchema>;
+
+export const FindingKeySchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9._:/-]{0,127}$/u, "invalid findingKey");
+export type FindingKey = z.infer<typeof FindingKeySchema>;
+
+export const WorktreeIdSchema = z
+  .string()
+  .trim()
+  .regex(/^wtr_[a-z0-9]{6,32}$/u, "expected wtr_<id>");
+export type WorktreeId = z.infer<typeof WorktreeIdSchema>;
+
+export const CommitIdSchema = z
+  .string()
+  .trim()
+  .regex(/^cmt_[a-z0-9]{6,32}$/u, "expected cmt_<id>");
+export type CommitId = z.infer<typeof CommitIdSchema>;
+
 export const Sha256HexSchema = z
   .string()
   .trim()

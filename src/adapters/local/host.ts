@@ -10,7 +10,20 @@ import { assertValidGitRef, runGit } from "../../host/git/run-git.ts";
 import {
   auditSkillDirectory,
   captureArtifactFingerprint,
+  cleanupReviewSnapshot,
+  cleanupWorktree,
+  createHostJobManager,
+  createReviewSnapshot,
+  createWorktree,
   discoverAndAuditSkills,
+  evaluateAntiGoodhart,
+  localCommit,
+  mergeWorktree,
+  prepareCheckpoint,
+  pruneReviewSnapshots,
+  readDiff,
+  readTreeDiff,
+  rollbackToSha,
 } from "../../host/index.ts";
 import type { HostPort } from "../../ports/index.ts";
 
@@ -108,10 +121,20 @@ export function loadBelayConfig(repoPath: string): BelayConfig {
   return BelayConfigSchema.parse(parsed);
 }
 
+export interface LocalHostPortOptions {
+  readonly hostDataDir?: string;
+}
+
 /** Creates a local filesystem-backed `HostPort` implementation. */
-export function createLocalHostPort(): HostPort {
+export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPort {
+  const jobManager = createHostJobManager(
+    options.hostDataDir !== undefined ? { hostDataDir: options.hostDataDir } : {},
+  );
+  const defaultHostDataDir = options.hostDataDir;
+
   return {
     captureFingerprint: ({ repoPath }) => captureArtifactFingerprint(repoPath),
+    evaluateAntiGoodhart: (input) => evaluateAntiGoodhart(input),
     listSkills: async ({ repoPath, includeGlobal }) => {
       const discovered = discoverAndAuditSkills({
         repoPath,
@@ -133,5 +156,61 @@ export function createLocalHostPort(): HostPort {
     auditSkillDirectory: async ({ repoPath, dirPath }) => {
       return auditSkillDirectory({ repoPath, dirPath }).auditFindings;
     },
+    hostJobStart: async (input) => jobManager.start(input),
+    hostJobStatus: async (input) => jobManager.status(input),
+    hostJobCancel: (input) => jobManager.cancel(input),
+    createReviewSnapshot: (input) =>
+      createReviewSnapshot({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    cleanupReviewSnapshot: (input) =>
+      cleanupReviewSnapshot({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    pruneReviewSnapshots: (input) =>
+      pruneReviewSnapshots({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    createWorktree: (input) =>
+      createWorktree({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    mergeWorktree: (input) => mergeWorktree(input),
+    cleanupWorktree: (input) =>
+      cleanupWorktree({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    prepareCheckpoint: (input) =>
+      prepareCheckpoint({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    rollbackToSha: (input) => rollbackToSha(input),
+    localCommit: (input) => localCommit(input),
+    readDiff: (input) =>
+      readDiff({
+        ...input,
+        ...(input.hostDataDir === undefined && defaultHostDataDir !== undefined
+          ? { hostDataDir: defaultHostDataDir }
+          : {}),
+      }),
+    readTreeDiff: (input) => readTreeDiff(input),
   };
 }
