@@ -1,0 +1,296 @@
+import type {
+  AcceptanceScenario,
+  AcceptanceVerdict,
+  DebtRecord,
+  ExternalEvidenceReceipt,
+  SessionRecord,
+} from "../../domain/index.ts";
+import {
+  AcceptanceScenarioSchema,
+  DebtRecordSchema,
+  SessionRecordSchema,
+} from "../../domain/index.ts";
+import type { SqlDatabaseLike } from "../../ports/index.ts";
+import { applyBelaySchema } from "./schema.ts";
+
+type Row = Record<string, unknown>;
+
+function str(row: Row, key: string): string {
+  const value = row[key];
+  return typeof value === "string" ? value : "";
+}
+
+function nstr(row: Row, key: string): string | null {
+  const value = row[key];
+  return typeof value === "string" ? value : null;
+}
+
+function num(row: Row, key: string): number {
+  const value = row[key];
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  return 0;
+}
+
+function nnum(row: Row, key: string): number | null {
+  const value = row[key];
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  return null;
+}
+
+function runTx<T>(db: SqlDatabaseLike, fn: () => T): T {
+  if (typeof db.withTx === "function") return db.withTx(fn);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const out = fn();
+    db.exec("COMMIT");
+    return out;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* preserve original error */
+    }
+    throw error;
+  }
+}
+
+function mapSession(row: Row): SessionRecord {
+  return SessionRecordSchema.parse({
+    sessionId: str(row, "session_id"),
+    repoPath: str(row, "repo_path"),
+    targetBranch: str(row, "target_branch"),
+    title: str(row, "title"),
+    status: str(row, "status"),
+    createdAt: num(row, "created_at"),
+    updatedAt: num(row, "updated_at"),
+  });
+}
+
+function mapScenario(row: Row): AcceptanceScenario {
+  const parsedChecks: unknown = JSON.parse(str(row, "required_checks_json") || "[]");
+  return AcceptanceScenarioSchema.parse({
+    scenarioId: str(row, "scenario_id"),
+    sessionId: str(row, "session_id"),
+    repoPath: str(row, "repo_path"),
+    title: str(row, "title"),
+    expectedProducer: str(row, "expected_producer"),
+    requiredChecks: Array.isArray(parsedChecks) ? parsedChecks : [],
+    verdict: str(row, "verdict"),
+    lastReceiptDigest: nstr(row, "last_receipt_digest"),
+    updatedAt: num(row, "updated_at"),
+  });
+}
+
+function mapDebt(row: Row): DebtRecord {
+  return DebtRecordSchema.parse({
+    debtId: str(row, "debt_id"),
+    repoPath: str(row, "repo_path"),
+    targetBranch: str(row, "target_branch"),
+    originSessionId: str(row, "origin_session_id"),
+    kind: str(row, "kind"),
+    scopeRef: str(row, "scope_ref"),
+    reason: str(row, "reason"),
+    createdAt: num(row, "created_at"),
+    resolvedBy: nstr(row, "resolved_by"),
+    resolvedAt: nnum(row, "resolved_at"),
+  });
+}
+
+/** Pure driver-agnostic ledger store (`SqlDatabaseLike` only; zero SQLite driver imports). */
+export function createBelayLedger(db: SqlDatabaseLike) {
+  function init(): void {
+    applyBelaySchema((sql) => db.exec(sql));
+  }
+
+  function putSession(session: SessionRecord): void {
+    const valid = SessionRecordSchema.parse(session);
+    db.prepare(
+      `INSERT INTO belay_sessions (session_id, repo_path, target_branch, title, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         target_branch = excluded.target_branch,
+         title = excluded.title,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    ).run(
+      valid.sessionId,
+      valid.repoPath,
+      valid.targetBranch,
+      valid.title,
+      valid.status,
+      valid.createdAt,
+      valid.updatedAt,
+    );
+  }
+
+  function getLatestSession(repoPath?: string): SessionRecord | null {
+    const row = repoPath
+      ? db
+          .prepare(
+            `SELECT * FROM belay_sessions WHERE repo_path = ? ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(repoPath)
+      : db.prepare(`SELECT * FROM belay_sessions ORDER BY updated_at DESC LIMIT 1`).get();
+    return row ? mapSession(row as Row) : null;
+  }
+
+  function putScenario(scenario: AcceptanceScenario): void {
+    const valid = AcceptanceScenarioSchema.parse(scenario);
+    db.prepare(
+      `INSERT INTO belay_acceptance_scenarios
+         (scenario_id, session_id, repo_path, title, expected_producer, required_checks_json, verdict, last_receipt_digest, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scenario_id) DO UPDATE SET
+         title = excluded.title,
+         expected_producer = excluded.expected_producer,
+         required_checks_json = excluded.required_checks_json,
+         verdict = excluded.verdict,
+         last_receipt_digest = excluded.last_receipt_digest,
+         updated_at = excluded.updated_at`,
+    ).run(
+      valid.scenarioId,
+      valid.sessionId,
+      valid.repoPath,
+      valid.title,
+      valid.expectedProducer,
+      JSON.stringify(valid.requiredChecks),
+      valid.verdict,
+      valid.lastReceiptDigest,
+      valid.updatedAt,
+    );
+  }
+
+  function listScenarios(sessionId?: string): AcceptanceScenario[] {
+    const rows = sessionId
+      ? db
+          .prepare(
+            `SELECT * FROM belay_acceptance_scenarios WHERE session_id = ? ORDER BY scenario_id ASC`,
+          )
+          .all(sessionId)
+      : db.prepare(`SELECT * FROM belay_acceptance_scenarios ORDER BY scenario_id ASC`).all();
+    return (rows as Row[]).map(mapScenario);
+  }
+
+  function recordReceiptAndVerdict(input: {
+    readonly receiptDigest: string;
+    readonly receipt: ExternalEvidenceReceipt;
+    readonly verdict: AcceptanceVerdict;
+    readonly nowMs: number;
+  }): void {
+    runTx(db, () => {
+      db.prepare(
+        `INSERT OR IGNORE INTO belay_evidence_receipts
+           (receipt_digest, scenario_id, producer, candidate_sha, tree_fingerprint_digest, artifact_digest, control_passed, verdict, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        input.receiptDigest,
+        input.receipt.scenarioId,
+        input.receipt.producer,
+        input.receipt.candidateSha,
+        input.receipt.treeFingerprintDigest,
+        input.receipt.artifactDigest,
+        input.receipt.controlPassed ? 1 : 0,
+        input.verdict,
+        JSON.stringify(input.receipt),
+        input.nowMs,
+      );
+      db.prepare(
+        `UPDATE belay_acceptance_scenarios
+         SET verdict = ?, last_receipt_digest = ?, updated_at = ?
+         WHERE scenario_id = ?`,
+      ).run(input.verdict, input.receiptDigest, input.nowMs, input.receipt.scenarioId);
+    });
+  }
+
+  function putDebt(debt: DebtRecord): void {
+    const valid = DebtRecordSchema.parse(debt);
+    db.prepare(
+      `INSERT INTO belay_debt_ledger
+         (debt_id, repo_path, target_branch, origin_session_id, kind, scope_ref, reason, created_at, resolved_by, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      valid.debtId,
+      valid.repoPath,
+      valid.targetBranch,
+      valid.originSessionId,
+      valid.kind,
+      valid.scopeRef,
+      valid.reason,
+      valid.createdAt,
+      valid.resolvedBy,
+      valid.resolvedAt,
+    );
+  }
+
+  function listDebts(
+    filter: {
+      readonly repoPath?: string;
+      readonly targetBranch?: string;
+      readonly onlyOpen?: boolean;
+    } = {},
+  ): DebtRecord[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.repoPath) {
+      clauses.push("repo_path = ?");
+      params.push(filter.repoPath);
+    }
+    if (filter.targetBranch) {
+      clauses.push("target_branch = ?");
+      params.push(filter.targetBranch);
+    }
+    if (filter.onlyOpen) {
+      clauses.push("resolved_at IS NULL");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = db
+      .prepare(`SELECT * FROM belay_debt_ledger ${where} ORDER BY created_at DESC`)
+      .all(...params);
+    return (rows as Row[]).map(mapDebt);
+  }
+
+  function resolveDebt(debtId: string, resolvedBy: string, nowMs: number): boolean {
+    const res = db
+      .prepare(
+        `UPDATE belay_debt_ledger SET resolved_by = ?, resolved_at = ? WHERE debt_id = ? AND resolved_at IS NULL`,
+      )
+      .run(resolvedBy, nowMs, debtId);
+    return Number(res.changes) > 0;
+  }
+
+  function appendEvent(input: {
+    readonly eventId: string;
+    readonly sessionId: string;
+    readonly eventType: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly nowMs: number;
+  }): void {
+    db.prepare(
+      `INSERT INTO belay_events (event_id, session_id, event_type, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      input.eventId,
+      input.sessionId,
+      input.eventType,
+      JSON.stringify(input.payload),
+      input.nowMs,
+    );
+  }
+
+  return {
+    init,
+    putSession,
+    getLatestSession,
+    putScenario,
+    listScenarios,
+    recordReceiptAndVerdict,
+    putDebt,
+    listDebts,
+    resolveDebt,
+    appendEvent,
+  };
+}
+
+export type BelayLedger = ReturnType<typeof createBelayLedger>;

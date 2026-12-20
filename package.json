@@ -1,0 +1,54 @@
+{
+  "name": "@euanguo/belay",
+  "version": "0.1.0",
+  "description": "Minimal deterministic verification & anti-drift harness for long-running AI coding agents.",
+  "license": "MIT",
+  "author": "euanguo",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "bin": {
+    "belay": "./dist/cli/index.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./domain": "./dist/domain/index.js",
+    "./kernel": "./dist/kernel/index.js",
+    "./ports": "./dist/ports/index.js",
+    "./core": "./dist/core/index.js"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.4.0",
+    "@types/node": "^22.15.0",
+    "dependency-cruiser": "^18.9.1",
+    "fast-check": "^5.0.1",
+    "knip": "^6.57.0",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && chmod +x dist/cli/index.js",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "lint": "biome check src test scripts",
+    "lint:deps": "depcruise src test --config .dependency-cruiser.cjs --output-type err",
+    "lint:knip": "knip",
+    "lint:structure": "node scripts/check-structure.mjs",
+    "lint:boundaries": "npm run lint:deps && npm run lint:knip && npm run lint:structure",
+    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "check": "npm run typecheck && npm run lint && npm run lint:boundaries && npm run build && npm run test",
+    "clean": "rm -rf dist"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/euanguo/belay.git"
+  }
+}
