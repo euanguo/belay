@@ -348,6 +348,10 @@ describe("agentskills.io scanner & supply-chain audit", () => {
         broken.auditFindings.some((f) => f.ruleId === "symlink_escape"),
         true,
       );
+      assert.equal(
+        broken.frontmatter.description,
+        "Dangling symlink or missing skill directory target",
+      );
 
       const crlf = discovered.bundles.find((b) => b.name === "crlf-skill");
       assert.ok(crlf);
