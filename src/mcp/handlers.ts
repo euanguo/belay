@@ -8,9 +8,12 @@ import {
 import { DEFAULT_LENS_TAG } from "../domain/index.ts";
 import { emitAci, getAction, type HandlerContext, resolveSession } from "./handler-ctx.ts";
 import {
+  SessionDecisionAddSchema,
+  SessionDecisionListSchema,
   SessionFinishSchema,
   SessionInitSchema,
   SessionListSchema,
+  SessionResumeSchema,
   SessionSkillsSchema,
   SessionStatusSchema,
   SubmitReviewToolSchema,
@@ -90,6 +93,71 @@ export async function handleSessionTool(ctx: HandlerContext, rawArgs: unknown): 
         ["cancelled_rounds", res.cancelledRoundIds.length],
         ["warnings", res.warnings.length > 0 ? res.warnings.join(" | ") : "none"],
       ]),
+      args.format,
+    );
+  }
+  if (action === "resume") {
+    const args = SessionResumeSchema.parse(rawArgs);
+    const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
+    return rt.services.decision.buildResume({
+      sessionId: session.sessionId,
+      format: args.format ?? "concise",
+      ...(args.minBlockingSeverity !== undefined
+        ? { minBlockingSeverity: args.minBlockingSeverity }
+        : {}),
+    });
+  }
+  if (action === "decision_add") {
+    const args = SessionDecisionAddSchema.parse(rawArgs);
+    const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
+    const fp = await rt.host.captureFingerprint({ repoPath: ctx.repoCtx.repoPath });
+    const res = rt.services.decision.add({
+      sessionId: session.sessionId,
+      actorKind: "agent",
+      decision: args.decision,
+      headSha: fp.headSha,
+    });
+    return emitAci(
+      rt,
+      "session-decision-add",
+      formatKv([
+        ["decision", res.decision.decisionId],
+        ["seq", res.decision.seq],
+        ["kind", res.decision.kind],
+        ["outcome", res.decision.outcome],
+        ["reversibility", res.decision.reversibility],
+        ["warning", res.warning ?? "none"],
+      ]),
+      args.format,
+    );
+  }
+  if (action === "decision_list") {
+    const args = SessionDecisionListSchema.parse(rawArgs);
+    const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
+    const rows = rt.services.decision.list({
+      sessionId: session.sessionId,
+      ...(args.kind !== undefined ? { kind: args.kind } : {}),
+      ...(args.outcome !== undefined ? { outcome: args.outcome } : {}),
+      ...(args.reversibility !== undefined ? { reversibility: args.reversibility } : {}),
+      ...(args.onlyActive !== undefined ? { onlyActive: args.onlyActive } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    });
+    return emitAci(
+      rt,
+      "session-decision-list",
+      formatToonTable(
+        "decisions",
+        ["id", "seq", "kind", "outcome", "rev", "actor", "title"],
+        rows.map((row) => [
+          row.decisionId,
+          row.seq,
+          row.kind,
+          row.outcome,
+          row.reversibility,
+          row.actorKind,
+          row.title,
+        ]),
+      ),
       args.format,
     );
   }

@@ -15,6 +15,7 @@ import { createSubprocessVerifier } from "../adapters/local/subprocess-verifier.
 import { resolveRepoContext } from "../cli/shared.ts";
 import {
   createBelayStores,
+  createDecisionService,
   createGateService,
   createReviewService,
   createSessionService,
@@ -149,6 +150,7 @@ async function main(): Promise<void> {
         spillPort,
         services: {
           session: createSessionService(serviceCtx),
+          decision: createDecisionService(serviceCtx),
           gate: createGateService(serviceCtx),
           review: createReviewService(serviceCtx),
           workspace: createWorkspaceService(serviceCtx),

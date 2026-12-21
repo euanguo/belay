@@ -2,6 +2,7 @@
 import { Command } from "commander";
 import { BELAY_BRANDING } from "../domain/index.ts";
 import { registerCoreCommands } from "./commands/core.ts";
+import { registerDecisionCommands } from "./commands/decision.ts";
 import { registerGateCommands } from "./commands/gate.ts";
 import { registerLoopCommands } from "./commands/loop.ts";
 import { registerReviewCommands } from "./commands/review.ts";
@@ -21,6 +22,7 @@ async function main(): Promise<void> {
     .showHelpAfterError(false);
 
   registerCoreCommands(program);
+  registerDecisionCommands(program);
   registerVerifyCommands(program);
   registerSkillCommands(program);
   registerGateCommands(program);

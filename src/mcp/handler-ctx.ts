@@ -3,6 +3,7 @@ import {
   type AciFormat,
   BelayServiceError,
   type BelayStores,
+  type DecisionService,
   formatAciOutput,
   type GateService,
   type ReviewService,
@@ -18,6 +19,7 @@ export interface McpRuntime {
   readonly spillPort: SpillPort;
   readonly services: {
     readonly session: SessionService;
+    readonly decision: DecisionService;
     readonly gate: GateService;
     readonly review: ReviewService;
     readonly workspace: WorkspaceService;

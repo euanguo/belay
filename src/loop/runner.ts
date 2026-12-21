@@ -19,6 +19,7 @@ import {
 import { resolveRepoContext } from "../cli/shared.ts";
 import {
   createBelayStores,
+  createDecisionService,
   createWorkspaceService,
   type StoredWorktreeRecord,
 } from "../core/index.ts";
@@ -31,6 +32,8 @@ import {
   commitAndVerifyWorktree,
   findNextUnmergedScenario,
   isLeaseHeartbeatLost,
+  recordRevertedIterationDecision,
+  resolveLoopResumeCapsule,
   resolveLoopWorkerTemplate,
   revalidateScenariosOnFinalTree,
   runLoopCleanup,
@@ -112,14 +115,12 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
   const clock = createLocalClock();
   const hash = createLocalHash();
   const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+  const hostRouter = createLocalHostRouter(host);
   const stores = createBelayStores(handle.db);
   stores.init();
-  const workspace = createWorkspaceService({
-    stores,
-    hostRouter: createLocalHostRouter(host),
-    clock,
-    hash,
-  });
+  const serviceCtx = { stores, hostRouter, clock, hash };
+  const workspace = createWorkspaceService(serviceCtx);
+  const decisionService = createDecisionService(serviceCtx);
 
   const abortController = new AbortController();
   let capturedSessionId: string | null = null;
@@ -311,6 +312,10 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
           delegationTokenHash: leaseToken.delegationTokenHash,
           delegatedWorktreePath: leaseToken.delegatedWorktreePath,
         });
+        const resumeCapsule = await resolveLoopResumeCapsule(decisionService, {
+          sessionId: session.sessionId,
+          minBlockingSeverity: config.minBlockingSeverity,
+        });
         const proc = spawnDetachedTemplateProcess({
           template: workerTemplate,
           sandboxPath: wt.worktreePath,
@@ -319,6 +324,7 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
             worktreePath: wt.worktreePath,
             scenario: nextScenario,
             iteration: iter,
+            resumeCapsule,
           }),
           includeSeatTokenEnv: false,
           extraEnv: { [LEASE_TOKEN_FILE_ENV]: leaseToken.tokenFile },
@@ -389,6 +395,14 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
       if (shuttingDown) break;
       if (leaseLostError !== null) throw leaseLostError;
 
+      await recordRevertedIterationDecision(decisionService, {
+        sessionId: session.sessionId,
+        scenarioId: nextScenario.scenarioId,
+        iteration: iter,
+        merged,
+        error: iterError,
+        headSha: targetHeadSha,
+      });
       const adv = advanceLoopBreaker({
         stores,
         session,

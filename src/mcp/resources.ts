@@ -19,6 +19,7 @@ export interface ResourceReadDeps {
     readonly stores: import("../core/index.ts").BelayStores;
     readonly services: {
       readonly session: ReturnType<typeof import("../core/index.ts").createSessionService>;
+      readonly decision: ReturnType<typeof import("../core/index.ts").createDecisionService>;
     };
   }>;
 }
@@ -27,6 +28,13 @@ const STATUS_RESOURCE: ResourceDescriptor = {
   uri: "belay://status",
   name: "Belay status anchor",
   description: "Compact session status anchor (<= 1,500 chars).",
+  mimeType: "text/plain",
+};
+
+const RESUME_RESOURCE: ResourceDescriptor = {
+  uri: "belay://resume",
+  name: "Belay resume capsule",
+  description: "UTF-8 byte-budgeted resume capsule with Dead-End Guard (<= 1,500 bytes).",
   mimeType: "text/plain",
 };
 
@@ -41,7 +49,7 @@ export function listResourcesForSeat(seatAuth: SeatAuthState): ResourceDescripto
   if (seatAuth.kind === "seat" || seatAuth.kind === "invalid") {
     return [STATUS_RESOURCE];
   }
-  return [STATUS_RESOURCE, SCENARIOS_RESOURCE];
+  return [STATUS_RESOURCE, SCENARIOS_RESOURCE, RESUME_RESOURCE];
 }
 
 export async function readBelayResource(
@@ -99,6 +107,53 @@ export async function readBelayResource(
     });
     return {
       contents: [{ uri, mimeType: STATUS_RESOURCE.mimeType, text: formatted }],
+    };
+  }
+
+  if (uri === RESUME_RESOURCE.uri) {
+    if (deps.seatAuth.kind === "seat" || deps.seatAuth.kind === "invalid") {
+      throw new Error(`ROLE_FORBIDDEN: resource "${uri}" is not accessible in this mode`);
+    }
+    if (!existsSync(deps.repoCtx.dbPath)) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: RESUME_RESOURCE.mimeType,
+            text: formatKv([
+              ["session", "none"],
+              ["repo", deps.repoCtx.canonicalRepoRoot],
+              ["branch", deps.repoCtx.branch],
+              ["hint", "call belay_session with action=init"],
+            ]),
+          },
+        ],
+      };
+    }
+    const runtime = await deps.openStores();
+    const latest = runtime.stores.ledger.getLatestSession(deps.repoCtx.canonicalRepoRoot);
+    if (latest === null) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: RESUME_RESOURCE.mimeType,
+            text: formatKv([
+              ["session", "none"],
+              ["repo", deps.repoCtx.canonicalRepoRoot],
+              ["branch", deps.repoCtx.branch],
+              ["hint", "call belay_session with action=init"],
+            ]),
+          },
+        ],
+      };
+    }
+    const capsule = await runtime.services.decision.buildResume({
+      sessionId: latest.sessionId,
+      format: "concise",
+    });
+    return {
+      contents: [{ uri, mimeType: RESUME_RESOURCE.mimeType, text: capsule }],
     };
   }
 

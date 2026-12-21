@@ -1,5 +1,10 @@
 import { runRegisteredProducerAccept } from "../adapters/local/accept.ts";
-import type { BelayStores, StoredWorktreeRecord, WorkspaceService } from "../core/index.ts";
+import type {
+  BelayStores,
+  DecisionService,
+  StoredWorktreeRecord,
+  WorkspaceService,
+} from "../core/index.ts";
 import {
   type AcceptanceScenario,
   type BelayConfig,
@@ -24,6 +29,7 @@ export function buildWorkerPrompt(input: {
   readonly worktreePath: string;
   readonly scenario: AcceptanceScenario;
   readonly iteration: number;
+  readonly resumeCapsule?: string | null;
 }): string {
   return [
     `# Belay Mode B Worker Task (iteration ${input.iteration})`,
@@ -36,7 +42,63 @@ export function buildWorkerPrompt(input: {
     "",
     "Make the minimal code change strictly inside worktree_path so the scenario passes.",
     "Do NOT modify .belay/** or protected files. Leave edits in the worktree (or commit on the slice branch).",
+    "",
+    "## Resume Capsule (Dead-End Guard)",
+    input.resumeCapsule !== undefined &&
+    input.resumeCapsule !== null &&
+    input.resumeCapsule.trim().length > 0
+      ? input.resumeCapsule
+      : "none",
   ].join("\n");
+}
+
+export async function resolveLoopResumeCapsule(
+  decisionService: DecisionService,
+  input: { readonly sessionId: string; readonly minBlockingSeverity: MinBlockingSeverity },
+): Promise<string | null> {
+  try {
+    return await decisionService.buildResume({
+      sessionId: input.sessionId,
+      format: "concise",
+      minBlockingSeverity: input.minBlockingSeverity,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function recordRevertedIterationDecision(
+  decisionService: DecisionService,
+  input: {
+    readonly sessionId: string;
+    readonly scenarioId: string;
+    readonly iteration: number;
+    readonly merged: boolean;
+    readonly error: string | null;
+    readonly headSha: string | null;
+  },
+): Promise<void> {
+  if (input.merged && input.error === null) return;
+  try {
+    await decisionService.add({
+      sessionId: input.sessionId,
+      actorKind: "system",
+      ...(input.headSha !== null ? { headSha: input.headSha } : {}),
+      decision: {
+        kind: "experiment",
+        outcome: "reverted",
+        reversibility: "two_way",
+        title: `Loop ${input.iteration} reverted ${input.scenarioId}`.slice(0, 120),
+        rationale: `Iteration failed and rolled back: ${input.error ?? "not merged"}`.slice(0, 600),
+        evidenceRef: {
+          kind: "test",
+          ref: `loop-iteration:${input.scenarioId}:${input.iteration}`.slice(0, 256),
+        },
+      },
+    });
+  } catch {
+    /* decision bookkeeping must never fail the loop */
+  }
 }
 
 /**

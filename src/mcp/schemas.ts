@@ -2,6 +2,9 @@ import { z } from "zod";
 import {
   AntiGoodhartRuleIdSchema,
   DebtKindSchema,
+  DecisionInputSchema,
+  DecisionKindSchema,
+  DecisionOutcomeSchema,
   FindingKeySchema,
   FindingSeveritySchema,
   GateLedgerIdSchema,
@@ -9,6 +12,8 @@ import {
   GitCommitShaSchema,
   GitRefSchema,
   LensTagSchema,
+  MinBlockingSeveritySchema,
+  ReversibilitySchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
@@ -48,7 +53,16 @@ export const ReviewSeatSpecSchema = z.strictObject({
 // ---------------------------------------------------------------------------
 
 export const SessionToolSchema = z.strictObject({
-  action: z.enum(["init", "status", "list", "finish", "skills"]),
+  action: z.enum([
+    "init",
+    "status",
+    "list",
+    "finish",
+    "skills",
+    "resume",
+    "decision_add",
+    "decision_list",
+  ]),
   format: FormatSchema.optional(),
   sessionId: SessionIdSchema.optional(),
   title: z.string().trim().min(1).max(240).optional(),
@@ -59,6 +73,12 @@ export const SessionToolSchema = z.strictObject({
   op: z.enum(["list", "audit"]).optional(),
   dirPath: z.string().trim().min(1).max(4096).optional(),
   includeGlobal: z.boolean().optional(),
+  minBlockingSeverity: MinBlockingSeveritySchema.optional(),
+  decision: DecisionInputSchema.optional(),
+  kind: DecisionKindSchema.optional(),
+  outcome: DecisionOutcomeSchema.optional(),
+  reversibility: ReversibilitySchema.optional(),
+  onlyActive: z.boolean().optional(),
 });
 
 const PARENT_VERIFY_ACTIONS = [
@@ -195,6 +215,29 @@ export const SessionSkillsSchema = z.strictObject({
   op: z.enum(["list", "audit"]),
   dirPath: z.string().trim().min(1).max(4096).optional(),
   includeGlobal: z.boolean().optional(),
+});
+
+export const SessionResumeSchema = z.strictObject({
+  action: z.literal("resume"),
+  format: FormatSchema.optional(),
+  sessionId: SessionIdSchema.optional(),
+  minBlockingSeverity: MinBlockingSeveritySchema.optional(),
+});
+export const SessionDecisionAddSchema = z.strictObject({
+  action: z.literal("decision_add"),
+  format: FormatSchema.optional(),
+  sessionId: SessionIdSchema.optional(),
+  decision: DecisionInputSchema,
+});
+export const SessionDecisionListSchema = z.strictObject({
+  action: z.literal("decision_list"),
+  format: FormatSchema.optional(),
+  sessionId: SessionIdSchema.optional(),
+  kind: DecisionKindSchema.optional(),
+  outcome: DecisionOutcomeSchema.optional(),
+  reversibility: ReversibilitySchema.optional(),
+  onlyActive: z.boolean().optional(),
+  limit: z.number().int().min(1).max(500).optional(),
 });
 
 export const VerifyAuditSchema = z.strictObject({
