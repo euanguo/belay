@@ -5,6 +5,7 @@ import {
   formatSessionStatus,
   formatToonTable,
 } from "../core/index.ts";
+import { DEFAULT_LENS_TAG } from "../domain/index.ts";
 import { emitAci, getAction, type HandlerContext, resolveSession } from "./handler-ctx.ts";
 import {
   SessionFinishSchema,
@@ -163,9 +164,15 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
     const seats = (args.seats ?? []).map((seat) => ({
       seatKey: seat.seatKey,
-      providerId: seat.providerId,
-      model: seat.model,
+      ...(seat.providerId !== undefined ? { providerId: seat.providerId } : {}),
+      ...(seat.model !== undefined ? { model: seat.model } : {}),
       ...(seat.reasoningLevel !== undefined ? { reasoningLevel: seat.reasoningLevel } : {}),
+      ...(seat.templateId !== undefined ? { templateId: seat.templateId } : {}),
+      ...(seat.lens !== undefined ? { lens: seat.lens } : {}),
+      ...(seat.reviewGuidanceId !== undefined ? { reviewGuidanceId: seat.reviewGuidanceId } : {}),
+      ...(seat.instructions !== undefined ? { instructions: seat.instructions } : {}),
+      ...(seat.instructionsFile !== undefined ? { instructionsFile: seat.instructionsFile } : {}),
+      ...(seat.skillNames !== undefined ? { skillNames: seat.skillNames } : {}),
     }));
     const res = await rt.services.review.start({
       sessionId: session.sessionId,
@@ -175,6 +182,8 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       ...(args.isolationMode !== undefined ? { isolationMode: args.isolationMode } : {}),
       ...(args.softTimeoutMin !== undefined ? { softTimeoutMin: args.softTimeoutMin } : {}),
       ...(args.hardTimeoutMin !== undefined ? { hardTimeoutMin: args.hardTimeoutMin } : {}),
+      ...(args.intent !== undefined ? { intent: args.intent } : {}),
+      ...(args.diffBaseRef !== undefined ? { diffBaseRef: args.diffBaseRef } : {}),
     });
     return emitAci(
       rt,
@@ -204,8 +213,8 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
     ]);
     const table = formatToonTable(
       "seats",
-      ["seat", "status", "verdict", "model"],
-      res.seats.map((s) => [s.seatKey, s.status, s.verdict ?? "-", s.model]),
+      ["seat", "lens", "status", "verdict", "model"],
+      res.seats.map((s) => [s.seatKey, s.lens, s.status, s.verdict ?? "-", s.model]),
     );
     return emitAci(rt, "review-status", `${head}\n${table}`, args.format);
   }
@@ -236,6 +245,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       ...(args.status !== undefined ? { status: args.status } : {}),
       ...(args.severity !== undefined ? { severity: args.severity } : {}),
       ...(args.findingKey !== undefined ? { findingKey: args.findingKey } : {}),
+      ...(args.lens !== undefined ? { lens: args.lens } : {}),
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
     });
     return emitAci(
@@ -243,11 +253,13 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       "review-findings",
       formatToonTable(
         "findings",
-        ["key", "severity", "status", "class", "file", "title"],
+        ["key", "severity", "status", "corrob", "lenses", "class", "file", "title"],
         rows.map((f) => [
           f.findingKey,
           f.severity,
           f.status,
+          f.corroboratedCount ?? 1,
+          (f.raisedByLenses ?? [DEFAULT_LENS_TAG]).join("|"),
           f.defectClass,
           f.file ?? "-",
           f.title,

@@ -21,6 +21,7 @@ import {
   mergeWorktree,
   prepareCheckpoint,
   pruneReviewSnapshots,
+  readBoundedTextFile,
   readCurrentBranch,
   readDiff,
   readTreeDiff,
@@ -227,6 +228,7 @@ export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPor
           : {}),
       }),
     readTreeDiff: (input) => readTreeDiff(input),
+    readBoundedTextFile: async (input) => readBoundedTextFile(input),
   };
 }
 

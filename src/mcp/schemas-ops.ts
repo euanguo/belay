@@ -5,6 +5,7 @@ import {
   FindingSeveritySchema,
   GitCommitShaSchema,
   GitRefSchema,
+  LensTagSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
@@ -28,6 +29,8 @@ export const ReviewStartSchema = z.strictObject({
   isolationMode: ReviewIsolationModeSchema.optional(),
   softTimeoutMin: z.number().positive().max(240).optional(),
   hardTimeoutMin: z.number().positive().max(480).optional(),
+  intent: z.string().trim().min(1).max(500).optional(),
+  diffBaseRef: z.string().trim().min(1).max(256).optional(),
 });
 export const ReviewStatusSchema = z.strictObject({
   action: z.literal("status"),
@@ -49,6 +52,7 @@ export const ReviewFindingsSchema = z.strictObject({
   status: ReviewFindingStatusSchema.optional(),
   severity: FindingSeveritySchema.optional(),
   findingKey: FindingKeySchema.optional(),
+  lens: LensTagSchema.optional(),
   limit: z.number().int().min(1).max(500).optional(),
 });
 export const ReviewDisputeSchema = z.strictObject({

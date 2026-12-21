@@ -8,11 +8,13 @@ import {
   GateTierSchema,
   GitCommitShaSchema,
   GitRefSchema,
+  LensTagSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
   ReviewSubmissionSchema,
   ScenarioIdSchema,
+  SeatKeySchema,
   SessionIdSchema,
   WorktreeIdSchema,
 } from "../domain/index.ts";
@@ -28,10 +30,16 @@ export const CommitJustificationSchema = z.strictObject({
 });
 
 export const ReviewSeatSpecSchema = z.strictObject({
-  seatKey: z.string().trim().min(1).max(120),
-  providerId: z.string().trim().min(1).max(120),
-  model: z.string().trim().min(1).max(200),
+  seatKey: SeatKeySchema,
+  providerId: z.string().trim().min(1).max(120).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
   reasoningLevel: z.string().trim().min(1).max(64).optional(),
+  templateId: z.string().trim().min(1).max(120).optional(),
+  lens: LensTagSchema.optional(),
+  reviewGuidanceId: z.string().trim().min(1).max(64).optional(),
+  instructions: z.string().trim().min(1).max(4000).optional(),
+  instructionsFile: z.string().trim().min(1).max(4096).optional(),
+  skillNames: z.array(z.string().trim().min(1).max(120)).max(5).optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -107,6 +115,9 @@ export const ReviewToolSchema = z.strictObject({
   isolationMode: ReviewIsolationModeSchema.optional(),
   softTimeoutMin: z.number().positive().max(240).optional(),
   hardTimeoutMin: z.number().positive().max(480).optional(),
+  intent: z.string().trim().min(1).max(500).optional(),
+  diffBaseRef: z.string().trim().min(1).max(256).optional(),
+  lens: LensTagSchema.optional(),
   roundId: ReviewRoundIdSchema.optional(),
   reason: z.string().trim().min(1).max(2000).optional(),
   status: ReviewFindingStatusSchema.optional(),

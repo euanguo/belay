@@ -329,10 +329,20 @@ export function spawnDetachedTemplateProcess(input: {
   };
 }
 
-export interface SubprocessVerifierOptions {
-  readonly templateName: string;
-  readonly template: BelayVerifierTemplate;
-}
+export type SubprocessVerifierOptions =
+  | {
+      readonly templateName: string;
+      readonly template: BelayVerifierTemplate;
+    }
+  | {
+      readonly templates: Readonly<Record<string, BelayVerifierTemplate>>;
+    }
+  | {
+      readonly resolveTemplate: (
+        name: string,
+        req: VerifierSpawnRequest,
+      ) => BelayVerifierTemplate | undefined | Promise<BelayVerifierTemplate | undefined>;
+    };
 
 export interface SubprocessVerifier extends VerifierPort {
   stopAll(): Promise<void>;
@@ -343,6 +353,28 @@ export interface SubprocessVerifier extends VerifierPort {
  * Config-driven `VerifierPort` executing a trusted `.belay/config.json#verifierTemplates`
  * command with `shell: false`, detached process group cleanup, and `0o600` token file delivery.
  */
+async function resolveVerifierTemplate(
+  options: SubprocessVerifierOptions,
+  model: string,
+  req: VerifierSpawnRequest,
+): Promise<{ readonly templateName: string; readonly template: BelayVerifierTemplate }> {
+  if ("template" in options) {
+    return { templateName: options.templateName, template: options.template };
+  }
+  if ("templates" in options) {
+    const template = Object.hasOwn(options.templates, model) ? options.templates[model] : undefined;
+    if (template === undefined) {
+      throw new Error(`TEMPLATE_NOT_FOUND: verifier template "${model}" is not configured`);
+    }
+    return { templateName: model, template };
+  }
+  const template = await options.resolveTemplate(model, req);
+  if (template === undefined) {
+    throw new Error(`TEMPLATE_NOT_FOUND: verifier template "${model}" is not configured`);
+  }
+  return { templateName: model, template };
+}
+
 export function createSubprocessVerifier(options: SubprocessVerifierOptions): SubprocessVerifier {
   const actors = new Map<string, SpawnedTemplateProcess>();
   let seq = 0;
@@ -361,8 +393,9 @@ export function createSubprocessVerifier(options: SubprocessVerifierOptions): Su
     async spawnSeat(req: VerifierSpawnRequest) {
       seq += 1;
       const actorId = `sub_${req.roundId}_${req.seatKey}_${seq}`;
+      const resolved = await resolveVerifierTemplate(options, req.model, req);
       const proc = spawnDetachedTemplateProcess({
-        template: options.template,
+        template: resolved.template,
         sandboxPath: req.repoPath,
         prompt: req.prompt,
         token: req.nonce,
@@ -373,7 +406,7 @@ export function createSubprocessVerifier(options: SubprocessVerifierOptions): Su
       return {
         actorId,
         providerId: "subprocess",
-        model: options.templateName,
+        model: resolved.templateName,
       };
     },
     async send(actorId: string, prompt: string): Promise<void> {

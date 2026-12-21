@@ -235,6 +235,13 @@ function createServiceHarness() {
       fileSummaries: [],
       truncated: false,
     }),
+    readBoundedTextFile: async () => ({
+      content: "",
+      truncated: false,
+      bytes: 0,
+      totalBytes: 0,
+      contentSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    }),
   };
 
   const verifier: VerifierPort = {
@@ -550,6 +557,11 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
     });
     assert.notEqual(k1, k2);
 
+    const critKey = deriveCanonicalFindingKey({
+      defectClass: "auth_scope_escalation",
+      file: "src/auth.ts",
+    });
+
     const r1 = reduceReviewRound({
       sessionId: "ses_abcdef123456",
       roundId: "rvr_00000001",
@@ -563,7 +575,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
           seatKey: "a",
           findings: [
             {
-              findingKey: "crit-p0",
+              findingKey: "forged-explicit-key",
               defectClass: "auth_scope_escalation",
               severity: "P0",
               title: "Critical bug",
@@ -571,11 +583,12 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
               file: "src/auth.ts",
             },
           ],
-          closures: [{ findingKey: "crit-p0", proof: "self closing in same round" }],
+          closures: [{ findingKey: critKey, proof: "self closing in same round" }],
         },
         { seatKey: "b", findings: [], closures: [] },
       ],
     });
+    assert.equal(r1.findings[0]?.findingKey, critKey);
     assert.equal(r1.rejectedClosures[0]?.reason, "same_round_self_closure");
     assert.equal(r1.findings[0]?.status, "open");
 
@@ -584,7 +597,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
       sessionId: "ses_abcdef123456",
       roundId: "rvr_00000002",
       roundHeadSha: "2".repeat(40),
-      findingCreatedHeadShas: { "crit-p0": "1".repeat(40) },
+      findingCreatedHeadShas: { [critKey]: "1".repeat(40) },
       existing: r1.findings,
       requiredSeats: ["a", "b"],
       seatStatuses: { a: "submitted", b: "submitted" },
@@ -594,7 +607,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
         {
           seatKey: "b",
           findings: [],
-          closures: [{ findingKey: "crit-p0", proof: "seat b thinks it is fixed" }],
+          closures: [{ findingKey: critKey, proof: "seat b thinks it is fixed" }],
         },
       ],
     });
@@ -605,7 +618,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
       sessionId: "ses_abcdef123456",
       roundId: "rvr_00000002",
       roundHeadSha: "1".repeat(40),
-      findingCreatedHeadShas: { "crit-p0": "1".repeat(40) },
+      findingCreatedHeadShas: { [critKey]: "1".repeat(40) },
       existing: r1.findings,
       requiredSeats: ["a", "b"],
       seatStatuses: { a: "submitted", b: "submitted" },
@@ -614,12 +627,12 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
         {
           seatKey: "a",
           findings: [],
-          closures: [{ findingKey: "crit-p0", proof: "claiming fixed on same head" }],
+          closures: [{ findingKey: critKey, proof: "claiming fixed on same head" }],
         },
         {
           seatKey: "b",
           findings: [],
-          closures: [{ findingKey: "crit-p0", proof: "seat b concurs same head" }],
+          closures: [{ findingKey: critKey, proof: "seat b concurs same head" }],
         },
       ],
     });
@@ -630,7 +643,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
       sessionId: "ses_abcdef123456",
       roundId: "rvr_00000002",
       roundHeadSha: "2".repeat(40),
-      findingCreatedHeadShas: { "crit-p0": "1".repeat(40) },
+      findingCreatedHeadShas: { [critKey]: "1".repeat(40) },
       existing: r1.findings,
       requiredSeats: ["b", "c"],
       seatStatuses: { b: "submitted", c: "submitted" },
@@ -639,12 +652,12 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
         {
           seatKey: "b",
           findings: [],
-          closures: [{ findingKey: "crit-p0", proof: "verified fixed by seat b" }],
+          closures: [{ findingKey: critKey, proof: "verified fixed by seat b" }],
         },
         {
           seatKey: "c",
           findings: [],
-          closures: [{ findingKey: "crit-p0", proof: "verified fixed by seat c" }],
+          closures: [{ findingKey: critKey, proof: "verified fixed by seat c" }],
         },
       ],
     });

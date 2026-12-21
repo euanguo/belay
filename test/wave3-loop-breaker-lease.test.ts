@@ -495,9 +495,10 @@ const [, , promptFile, sandboxPath, tokenFile, repoPath, recordPath, mcpBin] = p
 const token = readFileSync(tokenFile, "utf8").trim();
 const mode = statSync(tokenFile).mode & 0o777;
 const prompt = readFileSync(promptFile, "utf8");
-const roundMatch = /Blind Review Assignment \\((rvr_[a-z0-9]+) \\/ seat: ([^)]+)\\)/.exec(prompt);
+const roundMatch = /- round_id: (rvr_[a-z0-9]+)/.exec(prompt);
+const seatMatch = /- seat_key: ([^\\n]+)/.exec(prompt);
 const roundId = roundMatch[1];
-const seatKey = roundMatch[2];
+const seatKey = seatMatch[1].trim();
 writeFileSync(recordPath, JSON.stringify({
   argv: process.argv,
   tokenInArgv: process.argv.some((a) => a.includes(token)),

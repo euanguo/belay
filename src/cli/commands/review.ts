@@ -11,11 +11,39 @@ import { createSubprocessVerifier } from "../../adapters/local/subprocess-verifi
 import { BelayServiceError, createReviewService } from "../../core/index.ts";
 import {
   FindingSeveritySchema,
+  type LensTag,
+  LensTagSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
 } from "../../domain/index.ts";
 import { readHeadSha } from "../../host/index.ts";
 import { CliError, openStoresLazy, resolveRepoContext } from "../shared.ts";
+
+function collectOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
+function parseSeatOption(raw: string): {
+  readonly seatKey: string;
+  readonly templateId: string;
+  readonly lens?: LensTag;
+} {
+  const parts = raw.split(":");
+  if (parts.length < 2 || parts.length > 3) {
+    throw new CliError("INVALID_INPUT", "--seat must be <key:template[:lens]>");
+  }
+  const seatKey = (parts[0] ?? "").trim();
+  const templateId = (parts[1] ?? "").trim();
+  if (seatKey.length === 0 || templateId.length === 0) {
+    throw new CliError("INVALID_INPUT", "--seat requires non-empty key and template");
+  }
+  const lensRaw = parts[2]?.trim();
+  return {
+    seatKey,
+    templateId,
+    ...(lensRaw !== undefined && lensRaw.length > 0 ? { lens: LensTagSchema.parse(lensRaw) } : {}),
+  };
+}
 
 export function registerReviewCommands(program: Command): void {
   const review = program
@@ -25,11 +53,15 @@ export function registerReviewCommands(program: Command): void {
   review
     .command("start")
     .description(
-      "Start a blind review round (uses trusted verifierTemplates when --template is given)",
+      "Start a blind review round (uses trusted verifierTemplates via --template or --seat)",
     )
     .option("--isolation <mode>", "snapshot | inplace", "snapshot")
     .option("--template <name>", "Verifier template name from trusted .belay/config.json")
     .option("--seat-key <key>", "Seat key when starting via --template", "seat-1")
+    .option("--seat <key:template[:lens]>", "Repeatable seat spec", collectOption, [])
+    .option("--intent <text>", "Round intent (<= 500 chars)")
+    .option("--instructions-file <relPath>", "Snapshot instructions file for seats")
+    .option("--skill <name>", "Repeatable audited skill name", collectOption, [])
     .option("--repo <path>", "Repository path")
     .option("--json", "Emit JSON output")
     .action(
@@ -37,10 +69,26 @@ export function registerReviewCommands(program: Command): void {
         isolation?: string;
         template?: string;
         seatKey?: string;
+        seat?: string[];
+        intent?: string;
+        instructionsFile?: string;
+        skill?: string[];
         repo?: string;
         json?: boolean;
       }) => {
         const isolationMode = ReviewIsolationModeSchema.parse(opts.isolation ?? "snapshot");
+        const seatOptions = opts.seat ?? [];
+        if (seatOptions.length > 0 && opts.template !== undefined) {
+          throw new CliError("INVALID_INPUT", "Use either --seat or --template, not both.");
+        }
+        const requestedSeats = seatOptions.map(parseSeatOption);
+        if (opts.template !== undefined) {
+          requestedSeats.push({
+            seatKey: opts.seatKey?.trim() || "seat-1",
+            templateId: opts.template,
+          });
+        }
+        const skillNames = opts.skill ?? [];
         const ctx = await resolveRepoContext(opts.repo);
         const opened = await openStoresLazy(ctx.dbPath);
         try {
@@ -52,10 +100,12 @@ export function registerReviewCommands(program: Command): void {
           let verifier: ReturnType<typeof createSubprocessVerifier> | undefined;
           let seats: {
             readonly seatKey: string;
-            readonly providerId: string;
-            readonly model: string;
+            readonly templateId: string;
+            readonly lens?: LensTag;
+            readonly instructionsFile?: string;
+            readonly skillNames?: readonly string[];
           }[] = [];
-          if (opts.template !== undefined) {
+          if (requestedSeats.length > 0) {
             const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
             if (
               ctx.isGitRepo &&
@@ -68,24 +118,28 @@ export function registerReviewCommands(program: Command): void {
             }
             const config = loadBelayConfig(ctx.repoPath);
             const templates = config.verifierTemplates;
-            const template =
-              templates !== undefined && Object.hasOwn(templates, opts.template)
-                ? templates[opts.template]
-                : undefined;
-            if (template === undefined) {
-              throw new CliError(
-                "TEMPLATE_NOT_FOUND",
-                `Verifier template "${opts.template}" is not configured in .belay/config.json#verifierTemplates`,
-              );
+            for (const seat of requestedSeats) {
+              const template =
+                templates !== undefined && Object.hasOwn(templates, seat.templateId)
+                  ? templates[seat.templateId]
+                  : undefined;
+              if (template === undefined) {
+                throw new CliError(
+                  "TEMPLATE_NOT_FOUND",
+                  `Verifier template "${seat.templateId}" is not configured in .belay/config.json#verifierTemplates`,
+                );
+              }
             }
-            verifier = createSubprocessVerifier({ templateName: opts.template, template });
-            seats = [
-              {
-                seatKey: opts.seatKey?.trim() || "seat-1",
-                providerId: "subprocess",
-                model: opts.template,
-              },
-            ];
+            verifier = createSubprocessVerifier({ templates: templates ?? {} });
+            seats = requestedSeats.map((seat) => ({
+              seatKey: seat.seatKey,
+              templateId: seat.templateId,
+              ...(seat.lens !== undefined ? { lens: seat.lens } : {}),
+              ...(opts.instructionsFile !== undefined
+                ? { instructionsFile: opts.instructionsFile }
+                : {}),
+              ...(skillNames.length > 0 ? { skillNames } : {}),
+            }));
           }
           const service = createReviewService({
             stores: opened.stores,
@@ -122,6 +176,7 @@ export function registerReviewCommands(program: Command): void {
               repoPath: ctx.repoPath,
               seats,
               isolationMode,
+              ...(opts.intent !== undefined ? { intent: opts.intent } : {}),
             });
           } catch (err) {
             cleanupSignals?.();
@@ -225,6 +280,7 @@ export function registerReviewCommands(program: Command): void {
     .option("--status <status>", "open | fixed | disputed | closed")
     .option("--severity <severity>", "P0 | P1 | P2 | P3")
     .option("--key <findingKey>", "Filter by exact finding key")
+    .option("--lens <tag>", "Filter by raisedByLenses tag")
     .option("--limit <n>", "Maximum rows to return")
     .option("--repo <path>", "Repository path")
     .option("--json", "Emit JSON output")
@@ -233,6 +289,7 @@ export function registerReviewCommands(program: Command): void {
         status?: string;
         severity?: string;
         key?: string;
+        lens?: string;
         limit?: string;
         repo?: string;
         json?: boolean;
@@ -241,6 +298,7 @@ export function registerReviewCommands(program: Command): void {
           opts.status !== undefined ? ReviewFindingStatusSchema.parse(opts.status) : undefined;
         const severity =
           opts.severity !== undefined ? FindingSeveritySchema.parse(opts.severity) : undefined;
+        const lens = opts.lens !== undefined ? LensTagSchema.parse(opts.lens) : undefined;
         const limit = opts.limit !== undefined ? Number(opts.limit) : undefined;
         if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
           throw new CliError("INVALID_INPUT", "--limit must be an integer between 1 and 500.");
@@ -264,6 +322,7 @@ export function registerReviewCommands(program: Command): void {
             ...(status !== undefined ? { status } : {}),
             ...(severity !== undefined ? { severity } : {}),
             ...(opts.key !== undefined ? { findingKey: opts.key } : {}),
+            ...(lens !== undefined ? { lens } : {}),
             ...(limit !== undefined ? { limit } : {}),
           });
           if (opts.json) {

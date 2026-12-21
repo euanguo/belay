@@ -11,6 +11,7 @@ import {
 import { createLocalHostPort, createLocalHostRouter } from "../adapters/local/host.ts";
 import { createLocalClock, createLocalHash } from "../adapters/local/runtime.ts";
 import { createLocalSpillPort } from "../adapters/local/spill.ts";
+import { createSubprocessVerifier } from "../adapters/local/subprocess-verifier.ts";
 import { resolveRepoContext } from "../cli/shared.ts";
 import {
   createBelayStores,
@@ -96,6 +97,7 @@ async function main(): Promise<void> {
 
   let sqliteClose: (() => void) | null = null;
   let runtimePromise: Promise<McpRuntime> | null = null;
+  let subprocessVerifier: ReturnType<typeof createSubprocessVerifier> | null = null;
 
   const getRuntime = (): Promise<McpRuntime> => {
     if (runtimePromise !== null) {
@@ -111,7 +113,36 @@ async function main(): Promise<void> {
       const hostRouter = createLocalHostRouter(host);
       const clock = createLocalClock();
       const hash = createLocalHash();
-      const serviceCtx = { stores, hostRouter, clock, hash, spillPort };
+      const verifier = createSubprocessVerifier({
+        resolveTemplate: async (name, req) => {
+          const session = stores.ledger.getSessionById(req.sessionId);
+          let baseRef = session?.baseSha ?? null;
+          if (baseRef === null) {
+            const fingerprint = await host.captureFingerprint({
+              repoPath: repoCtx.canonicalRepoRoot,
+            });
+            baseRef = fingerprint.headSha;
+          }
+          const trusted = await host.loadTrustedConfig({
+            repoPath: repoCtx.canonicalRepoRoot,
+            baseRef,
+          });
+          if (trusted.dirty) {
+            throw new Error(
+              "PROTECTED_CONFIG_DIRTY: .belay/config.json is dirty, untracked, ignored, symlinked, or modified since baseSha",
+            );
+          }
+          const templates = trusted.config.verifierTemplates;
+          if (templates === undefined || !Object.hasOwn(templates, name)) {
+            throw new Error(
+              `TEMPLATE_NOT_FOUND: verifier template "${name}" is not configured in .belay/config.json#verifierTemplates`,
+            );
+          }
+          return templates[name];
+        },
+      });
+      subprocessVerifier = verifier;
+      const serviceCtx = { stores, hostRouter, clock, hash, spillPort, verifier };
       return {
         stores,
         host,
@@ -170,6 +201,20 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    if (runtimePromise !== null) {
+      try {
+        await runtimePromise;
+      } catch {
+        /* ignore runtime init errors during shutdown */
+      }
+    }
+    if (subprocessVerifier !== null) {
+      try {
+        await subprocessVerifier.stopAll();
+      } catch {
+        /* ignore verifier stop errors */
+      }
+    }
     try {
       await server.close();
     } catch {
