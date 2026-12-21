@@ -449,7 +449,7 @@ describe("Wave 2A durable ledger dual-driver contract", () => {
 
       assert.throws(
         () => openLocalSqlite(dbPath),
-        /BELAY_DB_SCHEMA_OUTDATED: local ledger ".*belay\.db" uses schema v0 \(expected v7\)\. Remove .* \(and -wal\/-shm\) to initialize a clean ledger\./u,
+        /BELAY_DB_SCHEMA_OUTDATED: local ledger ".*belay\.db" uses schema v0 \(expected v8\)\. Remove .* \(and -wal\/-shm\) to initialize a clean ledger\./u,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -467,7 +467,7 @@ describe("Wave 2A durable ledger dual-driver contract", () => {
       newer.close();
       assert.throws(
         () => openLocalSqlite(dbPath),
-        /BELAY_DB_SCHEMA_INCOMPATIBLE: local ledger ".*belay\.db" uses newer schema v99 \(this build supports v7\)/u,
+        /BELAY_DB_SCHEMA_INCOMPATIBLE: local ledger ".*belay\.db" uses newer schema v99 \(this build supports v8\)/u,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -61,7 +61,7 @@ export function registerGateCommands(program: Command): void {
             console.log(JSON.stringify(res, null, 2));
           } else {
             console.log(
-              `gate: ${res.ledger.ledgerId} tier=${res.ledger.tier} status=${res.ledger.status} reused=${res.reused}${
+              `gate: ${res.ledger.ledgerId} tier=${res.ledger.tier} status=${res.ledger.status} reused=${res.reused} asyncWakeup=${res.asyncWakeup}${
                 res.ledger.jobId ? ` job=${res.ledger.jobId}` : ""
               }`,
             );

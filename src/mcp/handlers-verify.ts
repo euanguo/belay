@@ -122,6 +122,7 @@ export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): P
         ["tier", res.ledger.tier],
         ["status", res.ledger.status],
         ["reused", res.reused],
+        ["async_wakeup", res.asyncWakeup],
         ["job_id", res.ledger.jobId],
         ["log_path", res.ledger.logPath],
       ]),
@@ -131,10 +132,32 @@ export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): P
   if (action === "gate_status") {
     const args = VerifyGateStatusSchema.parse(rawArgs);
     const session = resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId);
+    const before =
+      args.ledgerId !== undefined
+        ? rt.stores.workspace.getGateLedger(args.ledgerId)
+        : rt.stores.workspace.getLatestGateLedger(session.sessionId);
+    const wasRunning =
+      before !== null && before.sessionId === session.sessionId && before.status === "running";
     const ledger = await rt.services.gate.status({
       sessionId: session.sessionId,
       ...(args.ledgerId !== undefined ? { ledgerId: args.ledgerId } : {}),
     });
+    if (
+      wasRunning &&
+      (ledger.status === "passed" || ledger.status === "failed" || ledger.status === "timed_out")
+    ) {
+      // One observed running→terminal transition drives the terminal side-effect claim so the
+      // interactive breaker is fed exactly once. `GATE_NOT_FOUND` still throws above, keeping
+      // the Wave L2 read-only-poll invariant (a missing ledger never touches the breaker).
+      try {
+        await rt.lifecycle.reconcileGate({
+          sessionId: session.sessionId,
+          ledgerId: ledger.ledgerId,
+        });
+      } catch {
+        /* a status poll must stay read-only even if a lifecycle side effect fails */
+      }
+    }
     const header = formatKv([
       ["ledger_id", ledger.ledgerId],
       ["tier", ledger.tier],

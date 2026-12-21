@@ -565,6 +565,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
         sessionId: session.sessionId,
         repoPath: "/repo",
         tier: "fast",
+        waitSec: 0,
       });
       await expectServiceError(
         () => h.sessions.finish({ sessionId: session.sessionId, status: "completed" }),
@@ -836,7 +837,12 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
       h.setConfig({ ...DEFAULT_BELAY_CONFIG, gates: { fast: ["npm test"] } }, false);
 
       // P1-7: debtResolve(deferred_gate) rejects ledger with mismatched commandsDigest.
-      const gate = await h.gates.run({ sessionId: s1.sessionId, repoPath: "/repo", tier: "fast" });
+      const gate = await h.gates.run({
+        sessionId: s1.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 0,
+      });
       h.stores.workspace.updateGateLedger({
         ledgerId: gate.ledger.ledgerId,
         status: "passed",
@@ -930,6 +936,7 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
         repoPath: "/repo",
         tier: "fast",
         force: true,
+        waitSec: 0,
       });
       const refreshed = await h.gates.cancel({
         sessionId: s1.sessionId,

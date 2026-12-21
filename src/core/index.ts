@@ -19,6 +19,7 @@ export {
   redactSecrets,
 } from "./format/aci.ts";
 export { formatResumeCapsule } from "./format/resume-capsule-format.ts";
+export { getBelayToolActionUsage } from "./format/tool-usage.ts";
 export {
   applyBelaySchema,
   BELAY_LOCAL_SCHEMA_VERSION,
@@ -80,13 +81,29 @@ export {
 } from "./services/errors.ts";
 export {
   createGateService,
+  DEFAULT_GATE_WAIT_SEC,
   type GateCancelInput,
   type GateRunInput,
   type GateRunResult,
   type GateService,
   type GateServiceDeps,
   type GateStatusInput,
+  resolveGateWaitSec,
 } from "./services/gate-service.ts";
+export {
+  createLifecycleService,
+  type LifecycleGateResult,
+  type LifecycleNotifyResult,
+  type LifecyclePolicy,
+  type LifecycleReviewResult,
+  type LifecycleSeatTerminal,
+  type LifecycleService,
+  type LifecycleServiceDeps,
+  type LifecycleTerminalOutcome,
+  MAX_NOTIFY_ATTEMPTS,
+  type ReconcileRunningOptions,
+  type ReconcileRunningResult,
+} from "./services/lifecycle-service.ts";
 export {
   getActiveProtectedViolations,
   type ProtectedViolationSource,

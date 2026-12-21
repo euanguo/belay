@@ -528,6 +528,7 @@ export async function launchReviewRound(
     finishedAt: null,
     updatedAt: now,
     notifiedAt: null,
+    terminalHandledAt: null,
   };
 
   try {

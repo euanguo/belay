@@ -43,6 +43,8 @@ export interface StoredReviewRound extends ReviewRoundRecord {
   readonly diffScope?: StoredReviewDiffScope;
   /** Epoch ms at which a settle notification was atomically claimed (null = unclaimed). */
   readonly notifiedAt?: number | null;
+  /** Epoch ms at which terminal side-effects were atomically claimed. */
+  readonly terminalHandledAt?: number | null;
 }
 
 export interface StoredReviewSeat extends ReviewSeatRecord {
@@ -103,6 +105,7 @@ export function mapRound(row: Row): StoredReviewRound {
     updatedAt: num(row, "updated_at"),
     diffScope: parseDiffScope(str(row, "diff_scope")),
     notifiedAt: nnum(row, "notified_at"),
+    terminalHandledAt: nnum(row, "terminal_handled_at"),
   };
 }
 

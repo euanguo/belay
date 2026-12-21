@@ -33,6 +33,8 @@ export interface StoredGateLedger extends GateLedgerRecord {
   readonly updatedAt: number;
   /** Epoch ms at which a settle notification was atomically claimed (null = unclaimed). */
   readonly notifiedAt?: number | null;
+  /** Epoch ms at which terminal side-effects (breaker feed) were atomically claimed. */
+  readonly terminalHandledAt?: number | null;
 }
 
 export interface StoredCommitRecord extends CommitRecord {
@@ -81,6 +83,7 @@ function mapGateLedger(row: Row): StoredGateLedger {
     startedAt,
     updatedAt: num(row, "updated_at"),
     notifiedAt: nnum(row, "notified_at"),
+    terminalHandledAt: nnum(row, "terminal_handled_at"),
   };
 }
 
@@ -141,8 +144,8 @@ export function createWorkspaceStore(db: SqlDatabaseLike) {
     });
     db.prepare(
       `INSERT INTO belay_gate_ledgers
-         (ledger_id, session_id, repo_path, tier, status, head_sha, tree_fingerprint_digest, tree_content_digest, commands_json, commands_digest, results_json, job_id, log_path, notified_at, started_at, finished_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (ledger_id, session_id, repo_path, tier, status, head_sha, tree_fingerprint_digest, tree_content_digest, commands_json, commands_digest, results_json, job_id, log_path, notified_at, terminal_handled_at, started_at, finished_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(ledger_id) DO UPDATE SET
          status = excluded.status,
          results_json = excluded.results_json,
@@ -150,6 +153,7 @@ export function createWorkspaceStore(db: SqlDatabaseLike) {
          log_path = excluded.log_path,
          finished_at = excluded.finished_at,
          notified_at = COALESCE(excluded.notified_at, belay_gate_ledgers.notified_at),
+         terminal_handled_at = COALESCE(belay_gate_ledgers.terminal_handled_at, excluded.terminal_handled_at),
          updated_at = excluded.updated_at`,
     ).run(
       valid.ledgerId,
@@ -166,6 +170,7 @@ export function createWorkspaceStore(db: SqlDatabaseLike) {
       valid.jobId,
       valid.logPath,
       record.notifiedAt ?? null,
+      record.terminalHandledAt ?? null,
       record.startedAt,
       valid.finishedAt,
       record.updatedAt,
@@ -243,12 +248,33 @@ export function createWorkspaceStore(db: SqlDatabaseLike) {
     return row ? mapGateLedger(row as Row) : null;
   }
 
+  /** All still-running gate ledgers (oldest first) for startup crash/restart reconciliation. */
+  function listRunningGateLedgers(): StoredGateLedger[] {
+    const rows = db
+      .prepare(
+        `SELECT * FROM belay_gate_ledgers WHERE status = 'running' ORDER BY started_at ASC, rowid ASC`,
+      )
+      .all();
+    return (rows as Row[]).map(mapGateLedger);
+  }
+
   /** Atomically claims the settle-notification lock (`notified_at IS NULL`). */
   function markGateNotified(ledgerId: string, nowMs: number): boolean {
     const res = db
       .prepare(
         `UPDATE belay_gate_ledgers SET notified_at = ?
          WHERE ledger_id = ? AND notified_at IS NULL`,
+      )
+      .run(nowMs, ledgerId);
+    return Number(res.changes) > 0;
+  }
+
+  /** Atomically claims terminal side-effects (breaker feed) exactly once per ledger. */
+  function claimGateTerminalHandled(ledgerId: string, nowMs: number): boolean {
+    const res = db
+      .prepare(
+        `UPDATE belay_gate_ledgers SET terminal_handled_at = ?
+         WHERE ledger_id = ? AND terminal_handled_at IS NULL`,
       )
       .run(nowMs, ledgerId);
     return Number(res.changes) > 0;
@@ -428,6 +454,8 @@ export function createWorkspaceStore(db: SqlDatabaseLike) {
     getLatestGateLedger,
     listGateLedgers,
     findFreshPassedGate,
+    listRunningGateLedgers,
+    claimGateTerminalHandled,
     markGateNotified,
     releaseGateNotified,
     cancelGateLedger,

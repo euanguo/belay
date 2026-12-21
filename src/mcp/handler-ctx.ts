@@ -6,6 +6,7 @@ import {
   type DecisionService,
   formatAciOutput,
   type GateService,
+  type LifecycleService,
   type ReviewService,
   type SessionService,
   type WorkspaceService,
@@ -17,6 +18,7 @@ export interface McpRuntime {
   readonly stores: BelayStores;
   readonly host: HostPort;
   readonly spillPort: SpillPort;
+  readonly lifecycle: LifecycleService;
   readonly services: {
     readonly session: SessionService;
     readonly decision: DecisionService;

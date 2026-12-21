@@ -258,6 +258,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       ...(args.diffBaseRef !== undefined ? { diffBaseRef: args.diffBaseRef } : {}),
       ...(args.diffScope !== undefined ? { diffScope: args.diffScope } : {}),
     });
+    rt.lifecycle.scheduleRoundWatchdog(res.round);
     return emitAci(
       rt,
       "review-start",
@@ -303,6 +304,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       roundId: args.roundId,
       ...(args.reason !== undefined ? { reason: args.reason } : {}),
     });
+    rt.lifecycle.clearRoundWatchdog(res.round.roundId);
     return emitAci(
       rt,
       "review-cancel",
@@ -387,6 +389,11 @@ export async function handleSubmitReviewTool(
     token: ctx.seatAuth.token,
     submission,
   });
+  if (res.round.status !== "running") {
+    // Guarded by `terminal_handled_at`: side effects + wakeup run exactly once even if a
+    // host also reconciles the same round concurrently.
+    await rt.lifecycle.onReviewRoundSettled(res.round.roundId);
+  }
   return emitAci(
     rt,
     "submit-review",

@@ -1,7 +1,7 @@
 /** Local SQLite ledger schema version (PRAGMA user_version). */
-export const BELAY_LOCAL_SCHEMA_VERSION = 7;
+export const BELAY_LOCAL_SCHEMA_VERSION = 8;
 
-/** Clean single-baseline v7 DDL (5 minimal primitives; zero legacy migrations). */
+/** Clean single-baseline v8 DDL (5 minimal primitives; zero legacy migrations). */
 export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS belay_sessions (
     session_id TEXT PRIMARY KEY,
@@ -123,6 +123,7 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
     job_id TEXT,
     log_path TEXT,
     notified_at INTEGER,
+    terminal_handled_at INTEGER,
     started_at INTEGER NOT NULL,
     finished_at INTEGER,
     updated_at INTEGER NOT NULL,
@@ -159,6 +160,7 @@ export const BELAY_SCHEMA_V1_STATEMENTS: readonly string[] = [
     hard_timeout_min INTEGER NOT NULL,
     summary TEXT,
     notified_at INTEGER,
+    terminal_handled_at INTEGER,
     created_at INTEGER NOT NULL,
     settled_at INTEGER,
     updated_at INTEGER NOT NULL,

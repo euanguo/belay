@@ -18,9 +18,12 @@ import {
   createBreakerService,
   createDecisionService,
   createGateService,
+  createLifecycleService,
   createReviewService,
   createSessionService,
   createWorkspaceService,
+  gateResultErrorSignature,
+  type LifecycleService,
   wrapServicesWithInteractiveBreaker,
 } from "../core/index.ts";
 import { BELAY_BRANDING } from "../domain/index.ts";
@@ -101,6 +104,7 @@ async function main(): Promise<void> {
   let sqliteClose: (() => void) | null = null;
   let runtimePromise: Promise<McpRuntime> | null = null;
   let subprocessVerifier: ReturnType<typeof createSubprocessVerifier> | null = null;
+  let lifecycleService: LifecycleService | null = null;
 
   const getRuntime = (): Promise<McpRuntime> => {
     if (runtimePromise !== null) {
@@ -159,7 +163,51 @@ async function main(): Promise<void> {
         },
         breakerService,
       );
-      return { stores, host, spillPort, services };
+      // Core-owned lifecycle: async settle wakeups, review watchdogs, restart reconciliation.
+      // Background terminal gates feed the SAME interactive breaker so drift is detected even
+      // when the gate settles after the synchronous tool call already returned `running`.
+      const lifecycle = createLifecycleService({
+        ...serviceCtx,
+        resolveMinBlockingSeverity: (sessionId) => breakerService.minBlockingSeverity(sessionId),
+        // Best-effort trusted-config policy: a config failure falls back to Core defaults
+        // (LifecycleService also guards this resolver with try/catch).
+        resolveLifecyclePolicy: async (sessionId) => {
+          try {
+            const session = stores.ledger.getSessionById(sessionId);
+            if (session === null) return {};
+            const trusted = await host.loadTrustedConfig({
+              repoPath: session.repoPath,
+              baseRef: session.baseSha,
+            });
+            return {
+              autoArchiveReviewSeats: trusted.config.autoArchiveReviewSeats,
+              notifyParentOnAsyncSettle: trusted.config.notifyParentOnAsyncSettle,
+            };
+          } catch {
+            return {};
+          }
+        },
+        onGateTerminal: async (ledger) => {
+          await breakerService.evaluate({
+            sessionId: ledger.sessionId,
+            errorSignature: gateResultErrorSignature(ledger),
+            ...(ledger.treeContentDigest !== null
+              ? { progressDigest: ledger.treeContentDigest }
+              : {}),
+          });
+        },
+        timers: {
+          // Never keep the stdio MCP process alive just for a watchdog.
+          setTimeout: (callback, ms) => {
+            const timer = setTimeout(callback, ms);
+            timer.unref?.();
+            return timer;
+          },
+          clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        },
+      });
+      lifecycleService = lifecycle;
+      return { stores, host, spillPort, services, lifecycle };
     })();
     return runtimePromise;
   };
@@ -220,6 +268,14 @@ async function main(): Promise<void> {
       } catch {
         /* ignore verifier stop errors */
       }
+    }
+    if (lifecycleService !== null) {
+      try {
+        lifecycleService.dispose();
+      } catch {
+        /* ignore watchdog dispose errors */
+      }
+      lifecycleService = null;
     }
     try {
       await server.close();

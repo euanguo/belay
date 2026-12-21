@@ -991,6 +991,7 @@ describe("Core services", () => {
         sessionId: session.sessionId,
         repoPath: "/repo",
         tier: "milestone",
+        waitSec: 0,
       });
       const cancelled = await h.gates.cancel({
         sessionId: session.sessionId,
@@ -1866,6 +1867,7 @@ describe("Core services", () => {
         repoPath: "/repo",
         tier: "fast",
         force: true,
+        waitSec: 0,
       });
       assert.equal(g2.ledger.status, "running");
       const cancelled = await h.gates.cancel({
@@ -1902,6 +1904,7 @@ describe("Core services", () => {
         repoPath: "/repo",
         tier: "fast",
         force: true,
+        waitSec: 0,
       });
       const cancelled4 = await h.gates.cancel({
         sessionId: s2.sessionId,

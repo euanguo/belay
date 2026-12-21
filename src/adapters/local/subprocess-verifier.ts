@@ -390,6 +390,8 @@ export function createSubprocessVerifier(options: SubprocessVerifierOptions): Su
   };
 
   return {
+    // Seat tokens/nonces live only in this in-process actor map: a restart invalidates them.
+    tokensSurviveRestart: false,
     async spawnSeat(req: VerifierSpawnRequest) {
       seq += 1;
       const actorId = `sub_${req.roundId}_${req.seatKey}_${seq}`;
@@ -431,6 +433,14 @@ export function createSubprocessVerifier(options: SubprocessVerifierOptions): Su
       const proc = actors.get(actorId);
       if (proc === undefined) return;
       await proc.stop();
+      pruneFinishedActors();
+    },
+    /** Archiving a subprocess seat terminates its process group (best-effort by caller). */
+    async archiveSeat(actorId: string): Promise<void> {
+      const proc = actors.get(actorId);
+      if (proc === undefined) return;
+      await proc.stop();
+      actors.delete(actorId);
       pruneFinishedActors();
     },
     async stopAll(): Promise<void> {

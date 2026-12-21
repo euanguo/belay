@@ -647,7 +647,7 @@ describe("Wave E3: immutable decision ledger", () => {
         updatedAt: 1,
       });
       let lastWarning: string | null = null;
-      for (let index = 0; index < 50; index += 1) {
+      for (let index = 0; index < 100; index += 1) {
         lastWarning = h.service.add({
           sessionId: capSession,
           actorKind: "agent",
@@ -661,7 +661,8 @@ describe("Wave E3: immutable decision ledger", () => {
         }).warning;
       }
       assert.ok(lastWarning !== null);
-      for (let index = 50; index < 100; index += 1) {
+      assert.match(lastWarning, /soft cap 100, hard cap 250/u);
+      for (let index = 100; index < 250; index += 1) {
         h.service.add({
           sessionId: capSession,
           actorKind: "agent",

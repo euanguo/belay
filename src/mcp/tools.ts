@@ -1,4 +1,4 @@
-import { formatAciError } from "../core/index.ts";
+import { formatAciError, getBelayToolActionUsage } from "../core/index.ts";
 import type { HandlerContext, McpRuntime } from "./handler-ctx.ts";
 import { handleReviewTool, handleSessionTool, handleSubmitReviewTool } from "./handlers.ts";
 import { handleVerifyTool } from "./handlers-verify.ts";
@@ -35,11 +35,17 @@ function okResult(text: string): McpToolCallResult {
   return { content: [{ type: "text", text }] };
 }
 
-function errResult(error: unknown): McpToolCallResult {
+function errResult(error: unknown, usageHint?: string): McpToolCallResult {
   return {
-    content: [{ type: "text", text: formatAciError(error) }],
+    content: [{ type: "text", text: formatAciError(error, usageHint) }],
     isError: true,
   };
+}
+
+function actionOf(rawArgs: unknown): string | undefined {
+  if (typeof rawArgs !== "object" || rawArgs === null || !("action" in rawArgs)) return undefined;
+  const action = (rawArgs as { readonly action?: unknown }).action;
+  return typeof action === "string" ? action : undefined;
 }
 
 /**
@@ -132,11 +138,12 @@ export function buildToolRegistry(input: {
           ),
         );
       }
+      const usageHint = getBelayToolActionUsage(name, actionOf(rawArgs));
       try {
         const text = await handler(rawArgs ?? {});
         return okResult(text);
       } catch (err) {
-        return errResult(err);
+        return errResult(err, usageHint);
       }
     },
   };
