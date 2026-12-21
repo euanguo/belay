@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   AntiGoodhartRuleIdSchema,
+  BenchmarkRequirementSchema,
   DebtKindSchema,
   DecisionInputSchema,
   DecisionKindSchema,
@@ -22,6 +23,7 @@ import {
   ScenarioIdSchema,
   SeatKeySchema,
   SessionIdSchema,
+  Sha256HexSchema,
   WorktreeIdSchema,
 } from "../domain/index.ts";
 
@@ -118,6 +120,10 @@ function buildVerifyToolSchema<const T extends readonly [string, ...string[]]>(a
     title: z.string().trim().min(1).max(240).optional(),
     expectedProducer: z.string().trim().min(1).max(120).optional(),
     requiredChecks: z.array(z.string().trim().min(1).max(120)).min(1).max(64).optional(),
+    seam: z.string().trim().min(1).max(120).optional(),
+    catches: z.array(z.string().trim().min(1).max(200)).max(8).optional(),
+    misses: z.array(z.string().trim().min(1).max(200)).max(8).optional(),
+    benchmarkRequirement: BenchmarkRequirementSchema.optional(),
     producerId: z.string().trim().min(1).max(120).optional(),
     receiptPath: z.string().trim().min(1).max(4096).optional(),
     artifactPath: z.string().trim().min(1).max(4096).optional(),
@@ -159,6 +165,7 @@ export const WorkspaceToolSchema = z.strictObject({
     "worktree_merge",
     "worktree_cleanup",
     "commit",
+    "verify_tree",
     "debt_add",
     "debt_list",
   ]),
@@ -174,6 +181,9 @@ export const WorkspaceToolSchema = z.strictObject({
   force: z.boolean().optional(),
   paths: z.array(z.string().trim().min(1).max(4096)).min(1).optional(),
   justifications: z.array(CommitJustificationSchema).optional(),
+  reversibility: ReversibilitySchema.optional(),
+  expectedTreeSha: GitCommitShaSchema.optional(),
+  expectedTreeContentDigest: Sha256HexSchema.optional(),
   kind: DebtKindSchema.optional(),
   scopeRef: z.string().trim().min(1).max(256).optional(),
   reason: z.string().trim().min(8).max(2000).optional(),
@@ -276,6 +286,10 @@ export const VerifyScenarioAddSchema = z.strictObject({
   title: z.string().trim().min(1).max(240),
   expectedProducer: z.string().trim().min(1).max(120),
   requiredChecks: z.array(z.string().trim().min(1).max(120)).min(1).max(64),
+  seam: z.string().trim().min(1).max(120).optional(),
+  catches: z.array(z.string().trim().min(1).max(200)).max(8).optional(),
+  misses: z.array(z.string().trim().min(1).max(200)).max(8).optional(),
+  benchmarkRequirement: BenchmarkRequirementSchema.optional(),
 });
 export const VerifyScenarioListSchema = z.strictObject({
   action: z.literal("scenario_list"),

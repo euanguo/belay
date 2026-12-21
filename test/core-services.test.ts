@@ -283,6 +283,28 @@ function createHarness(options?: {
       totalBytes: 0,
       contentSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     }),
+    verifyTreeInvariant: async (input) => {
+      const reasons: string[] = [];
+      if (currentFp.treeSha === null) {
+        reasons.push("repository HEAD is unborn (no tree SHA)");
+      } else if (currentFp.treeSha.toLowerCase() !== input.expectedTreeSha.toLowerCase()) {
+        reasons.push(
+          `treeSha mismatch: expected ${input.expectedTreeSha}, got ${currentFp.treeSha}`,
+        );
+      }
+      if (currentFp.dirty) {
+        reasons.push("working tree is dirty (staged, unstaged, or untracked changes present)");
+      }
+      return {
+        ok: reasons.length === 0,
+        expectedTreeSha: input.expectedTreeSha,
+        actualTreeSha: currentFp.treeSha,
+        dirty: currentFp.dirty,
+        untrackedCount: 0,
+        actualTreeContentDigest: sha256(canonicalJson(extractCanonicalTreeAnchor(currentFp))),
+        reasons,
+      };
+    },
   };
 
   const hostRouter: HostRouter = {

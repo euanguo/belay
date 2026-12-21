@@ -8,6 +8,7 @@ import {
   WorkspaceDebtListSchema,
   WorkspaceFingerprintSchema,
   WorkspaceRollbackSchema,
+  WorkspaceVerifyTreeSchema,
   WorkspaceWorktreeCleanupSchema,
   WorkspaceWorktreeCreateSchema,
   WorkspaceWorktreeListSchema,
@@ -171,6 +172,7 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
         ...(args.paths !== undefined ? { paths: args.paths } : {}),
         ...(args.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
         ...(args.justifications !== undefined ? { justifications: args.justifications } : {}),
+        ...(args.reversibility !== undefined ? { reversibility: args.reversibility } : {}),
       }),
     );
     return emit(
@@ -181,6 +183,29 @@ export async function handleWorkspaceTool(ctx: HandlerContext, rawArgs: unknown)
         ["branch", res.commit.branch],
         ["files", res.commit.paths.length],
         ["excused", res.excusedFindings.length],
+      ]),
+      args.format,
+    );
+  }
+  if (action === "verify_tree") {
+    const args = WorkspaceVerifyTreeSchema.parse(rawArgs);
+    const res = await rt.services.workspace.verifyTreeInvariant({
+      repoPath: ctx.repoCtx.repoPath,
+      expectedTreeSha: args.expectedTreeSha,
+      ...(args.expectedTreeContentDigest !== undefined
+        ? { expectedTreeContentDigest: args.expectedTreeContentDigest }
+        : {}),
+    });
+    return emit(
+      "workspace-verify-tree",
+      formatKv([
+        ["ok", res.ok],
+        ["expectedTreeSha", res.expectedTreeSha],
+        ["actualTreeSha", res.actualTreeSha ?? "none"],
+        ["dirty", res.dirty],
+        ["untrackedCount", res.untrackedCount],
+        ["actualTreeContentDigest", res.actualTreeContentDigest],
+        ["reasons", res.reasons.join("; ") || "none"],
       ]),
       args.format,
     );

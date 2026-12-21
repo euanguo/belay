@@ -3,7 +3,7 @@ export { evaluateAntiGoodhart } from "./diff/anti-goodhart.ts";
 export { createDoneExclusive, jobPaths } from "./gates/detached-job-store.ts";
 export { createHostJobManager } from "./gates/host-job-manager.ts";
 export { localCommit, prepareCheckpoint, rollbackToSha } from "./git/commit-checkpoint.ts";
-export { captureArtifactFingerprint } from "./git/fingerprint.ts";
+export { captureArtifactFingerprint, verifyTreeInvariant } from "./git/fingerprint.ts";
 export { readCurrentBranch, readHeadSha, resolveMainRepositoryRoot } from "./git/inspect.ts";
 export { readDiff, readTreeDiff } from "./git/read-diff.ts";
 export { GitError, runGit } from "./git/run-git.ts";

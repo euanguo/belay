@@ -6,11 +6,13 @@ import {
   GitCommitShaSchema,
   GitRefSchema,
   LensTagSchema,
+  ReversibilitySchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
   ReviewRoundModeSchema,
   SessionIdSchema,
+  Sha256HexSchema,
   WorktreeIdSchema,
 } from "../domain/index.ts";
 import { CommitJustificationSchema, ReviewSeatSpecSchema } from "./schemas.ts";
@@ -118,6 +120,13 @@ export const WorkspaceCommitSchema = z.strictObject({
   paths: z.array(z.string().trim().min(1).max(4096)).min(1).optional(),
   expectedHeadSha: GitCommitShaSchema.optional(),
   justifications: z.array(CommitJustificationSchema).optional(),
+  reversibility: ReversibilitySchema.optional(),
+});
+export const WorkspaceVerifyTreeSchema = z.strictObject({
+  action: z.literal("verify_tree"),
+  format: FormatSchema.optional(),
+  expectedTreeSha: GitCommitShaSchema,
+  expectedTreeContentDigest: Sha256HexSchema.optional(),
 });
 export const WorkspaceDebtAddSchema = z.strictObject({
   action: z.literal("debt_add"),

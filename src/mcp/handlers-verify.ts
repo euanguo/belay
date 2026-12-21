@@ -176,6 +176,12 @@ export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): P
       title: args.title,
       expectedProducer: args.expectedProducer,
       requiredChecks: args.requiredChecks,
+      ...(args.seam !== undefined ? { seam: args.seam } : {}),
+      ...(args.catches !== undefined ? { catches: args.catches } : {}),
+      ...(args.misses !== undefined ? { misses: args.misses } : {}),
+      ...(args.benchmarkRequirement !== undefined
+        ? { benchmarkRequirement: args.benchmarkRequirement }
+        : {}),
       verdict: "BLOCKED",
       lastReceiptDigest: null,
       updatedAt: createLocalClock().nowMs(),

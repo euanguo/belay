@@ -33,9 +33,9 @@ Common optional fields on read tools: `format?: "concise" | "detailed"`, `sessio
 | Tool | Role | `action` & Exact Required/Key Fields | Error Codes |
 | --- | --- | --- | --- |
 | `belay_session` | Parent / Worker | `init` (`title`, `targetBranch?`), `status` (), `list` (`limit?`), `finish` (`status: "completed" \| "paused" \| "abandoned"`, `summary?` — `"completed"` requires all scenarios `PASS`, 0 blocking findings, 0 open branch debts), `skills` (`op: "list" \| "audit"`, `dirPath?`) | `NO_SESSION`, `SCENARIOS_INCOMPLETE`, `OPEN_BLOCKING_FINDINGS`, `OPEN_BRANCH_DEBT` |
-| `belay_verify` | Parent / Worker | `audit` (`baseRef?`, `scopeGlobs?`, `strictLangs?`), `gate_run` (`tier: "fast" \| "milestone" \| "holdout"`, `waitSec?`, `force?`), `gate_status` (`ledgerId?`), `gate_cancel` (`ledgerId`), `scenario_add` (**Parent/CLI only** — `scenarioId`, `title`, `expectedProducer`, `requiredChecks`), `scenario_list` (), `accept_run` (`scenarioId`, `producerId` — **NO arbitrary command strings!**), `accept_verify` (`scenarioId`, `receiptPath` — verifies Ed25519 against `~/.config/belay/trusted-keys.json`) | `AST_ENGINE_UNAVAILABLE`, `AUDIT_INCOMPLETE`, `PRODUCER_NOT_REGISTERED`, `TREE_DRIFTED_DURING_RUN`, `MALFORMED_ACCEPT_OUTPUT`, `SCENARIO_CONTRACT_LOCKED`, `UNTRUSTED_RECEIPT_SOURCE` |
+| `belay_verify` | Parent / Worker | `audit` (`baseRef?`, `scopeGlobs?`, `strictLangs?`), `gate_run` (`tier: "fast" \| "milestone" \| "holdout"`, `waitSec?`, `force?`), `gate_status` (`ledgerId?`), `gate_cancel` (`ledgerId`), `scenario_add` (**Parent/CLI only** — `scenarioId`, `title`, `expectedProducer`, `requiredChecks`, `seam?`, `catches?`, `misses?`, `benchmarkRequirement?`), `scenario_list` (), `accept_run` (`scenarioId`, `producerId` — **NO arbitrary command strings!**), `accept_verify` (`scenarioId`, `receiptPath` — verifies Ed25519 against `~/.config/belay/trusted-keys.json`) | `AST_ENGINE_UNAVAILABLE`, `AUDIT_INCOMPLETE`, `PRODUCER_NOT_REGISTERED`, `TREE_DRIFTED_DURING_RUN`, `MALFORMED_ACCEPT_OUTPUT`, `SCENARIO_CONTRACT_LOCKED`, `UNTRUSTED_RECEIPT_SOURCE` |
 | `belay_review` | Parent | `start` (`seats?`, `rubric?`, `isolationMode?: "snapshot" \| "inplace"`, `mode?: "review" \| "disprove"`, `targetFindingKeys?: string[]` (1..10, `disprove` only), `softTimeoutMin?`, `hardTimeoutMin?`), `status` (`roundId?`), `cancel` (`roundId`, `reason?`), `findings` (`status?` includes `disproved_candidate`, `severity?`, `findingKey?`, `limit?`), `dispute` (`findingKey`, `reason` `>=8` chars) | `NO_SEAT_PROVIDER`, `READONLY_VIOLATION`, `DISPUTE_LIMIT_REACHED`, `DISPROVE_*` |
-| `belay_workspace` | Parent / Worker | `fingerprint` (), `checkpoint` (`label?`), `rollback` (`targetSha?`), `worktree_create` (`label`, `baseRef?`), `worktree_list` (), `worktree_merge` (`worktreeId`, `message?`, `expectedHeadSha?`), `worktree_cleanup` (`worktreeId`, `deleteBranch?`, `force?`), `commit` (`message`, `paths?`, `expectedHeadSha?`, `justifications?`), `debt_add` (`kind`, `scopeRef`, `reason` — server derives `severity`/`violationRule` from live findings/audit!), `debt_list` (`onlyOpen?`) | `GIT_SUBCOMMAND_FORBIDDEN`, `SESSION_LEASE_HELD`, `STALE_HEAD`, `P0_NOT_DEFERRABLE`, `RULE_NOT_DEFERRABLE`, `DEBT_CAP_REACHED`, `OPEN_BRANCH_DEBT` |
+| `belay_workspace` | Parent / Worker | `fingerprint` (), `checkpoint` (`label?`), `rollback` (`targetSha?`), `worktree_create` (`label`, `baseRef?`), `worktree_list` (), `worktree_merge` (`worktreeId`, `message?`, `expectedHeadSha?`), `worktree_cleanup` (`worktreeId`, `deleteBranch?`, `force?`), `commit` (`message`, `paths?`, `expectedHeadSha?`, `justifications?`, `reversibility?: "two_way" | "one_way"`), `verify_tree` (`expectedTreeSha`, `expectedTreeContentDigest?`), `debt_add` (`kind`, `scopeRef`, `reason` — server derives `severity`/`violationRule` from live findings/audit!), `debt_list` (`onlyOpen?`) | `GIT_SUBCOMMAND_FORBIDDEN`, `SESSION_LEASE_HELD`, `STALE_HEAD`, `P0_NOT_DEFERRABLE`, `RULE_NOT_DEFERRABLE`, `DEBT_CAP_REACHED`, `OPEN_BRANCH_DEBT` |
 | `belay_submit_review` | Blind-review seats ONLY | Registered ONLY when `BELAY_SEAT_TOKEN` (or `0600` token file) matches `sha256(token) === belay_review_seats.nonce_hash` for a `running` seat; invalidated immediately after submit. Payload: `{ roundId, seatKey, verdict: "pass" \| "fail", summary, findings[], closures[], disproofs[] }` (strict schema still rejects `mode`/`lens`/`vendorFamily`/`guidanceTrust`) | `INVALID_SEAT_TOKEN`, `SEAT_NOT_RUNNING`, `DISPROVE_*` |
 
 ### Read-Only MCP Resources
@@ -46,9 +46,19 @@ Common optional fields on read tools: `format?: "concise" | "detailed"`, `sessio
 ### `accept run` Structured Report Format
 Producer writes JSON to `reportPath` (or emits final stdout JSON line):
 ```json
-{ "controlPassed": true, "checks": { "login": true, "persist": true } }
+{
+  "controlPassed": true,
+  "checks": { "login": true, "persist": true },
+  "benchmark": {
+    "status": "faster",
+    "samples": 5,
+    "medianMs": 12.4,
+    "spreadPct": 2.1,
+    "limiter": "cpu"
+  }
+}
 ```
-Missing/invalid JSON → `MALFORMED_ACCEPT_OUTPUT` (`BLOCKED`). `exitCode !== 0` → `FAIL`.
+Missing/invalid JSON → `MALFORMED_ACCEPT_OUTPUT` (`BLOCKED`). `exitCode !== 0` → `FAIL`. When a scenario declares `benchmarkRequirement`, a missing/inconclusive/under-sampled/over-spread report is `BLOCKED`, while `slower` (or disallowed `unchanged`) is `FAIL`; `benchmark` stays optional for scenarios without a requirement.
 
 ## 3. Agent Hooks Protocol (`belay hook <event>`, Wave 2B)
 
@@ -92,5 +102,11 @@ JSON on `stdin`, JSON on `stdout`, zero warning noise on `stderr`/`stdout` on su
 - `belay decision list [--active] [--kind <k>] [--outcome <o>] [--reversibility <r>] [--limit <n>] [--json]` lists append-only decisions (newest `seq` first).
 - MCP `belay_session` extends the existing 4+1 tool ceiling with `resume`, `decision_add` (nested `decision: z.strictObject`; **no `actorKind` field**), and `decision_list`; `belay://resume` is a read-only resource for parent/worker only.
 - Supersede authority: agents may only supersede `actorKind="agent"` decisions whose outcome is not `reverted`/`blocked` and whose reversibility is not `one_way` (`DECISION_SUPERSEDE_FORBIDDEN`). Self/cross-session/forked supersedes, non-monotonic `seq`, and cycles fail with `DECISION_INVALID_SUPERSEDE`; `outcome="reverted"` and `kind="experiment" + outcome="accepted"` require structured `evidenceRef` (`DECISION_EVIDENCE_REQUIRED`).
-- SQLite immutability: `belay_decisions` rejects `UPDATE`, `DELETE`, and `INSERT OR REPLACE` with `DECISION_IMMUTABLE`; `ON DELETE RESTRICT` blocks deleting a parent session while decisions exist. Schema baseline is local `PRAGMA user_version = 5`.
+- SQLite immutability: `belay_decisions` rejects `UPDATE`, `DELETE`, and `INSERT OR REPLACE` with `DECISION_IMMUTABLE`; `ON DELETE RESTRICT` blocks deleting a parent session while decisions exist. Schema baseline is local `PRAGMA user_version = 6`.
 - Mode B loop injects the resume capsule (Dead-End Guard) into fresh worker prompts and auto-appends a `system` `experiment`/`reverted`/`two_way` decision on a failed or rolled-back iteration. Blind-review prompts receive an anti-anchoring `<decision_audit_digest>` (`<= 900 chars`) containing active `one_way` and recent `reverted`/`blocked` decisions, with `[UNANCHORED]`/`[STALE_HEAD]` flags and **no agent `rationale` prose**.
+
+### Wave E4 Contract Honesty Surface (CLI + MCP)
+- Scenarios persist optional `seam`, `catches` (<=8), `misses` (<=8), and `benchmarkRequirement` (`metric`, `direction: lower|higher`, `minSamples`, `maxSpreadPct?`, `allowUnchanged?`). Once created, any contract mutation is rejected with `SCENARIO_CONTRACT_LOCKED` (identical sorted contract re-registration remains idempotent). Local schema baseline is `PRAGMA user_version = 6`.
+- `belay scenario add` accepts `--seam`, repeatable `--catches`/`--misses`, and `--benchmark-metric|direction|min-samples|max-spread-pct|allow-unchanged` (all benchmark flags require metric + direction + min-samples together). `belay workspace commit` and MCP `belay_workspace(commit)` accept optional `reversibility: two_way|one_way`, persisted on `belay_commits.reversibility`.
+- `verifyTreeInvariant` (HostPort + `workspace-service` + CLI `belay workspace verify-tree --expected-tree <sha> [--expected-content-digest <sha256>] [--json]` + MCP `belay_workspace(verify_tree)`) proves `HEAD^{tree}` and canonical tree content digest match while requiring a clean tree with zero non-ignored untracked files; it forces `-c diff.ignoreSubmodules=none`, derives `untrackedCount` from the same status snapshot, and rejects any `assume-unchanged`/`skip-worktree` index flags; committed history rewrites with identical tree bytes remain valid.
+- Pure kernel `evaluateBenchmarkRequirement` (shared with downstream `host/accept-bridge.ts`) drives `AcceptReport.benchmark` fail-closed enforcement in both local `accept run` and signed `accept verify` (signed `ExternalEvidenceReceipt.benchmark` is optional, and missing/mismatched metric or direction/inconclusive/under-sampled/over-spread yields `BLOCKED`, slower/disallowed unchanged yields `FAIL`). `maxSpreadPct: 0` is valid.

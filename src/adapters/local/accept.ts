@@ -4,6 +4,8 @@ import { execa } from "execa";
 import type { BelayLedger } from "../../core/index.ts";
 import {
   type AcceptanceVerdict,
+  type AcceptBenchmarkReport,
+  type BenchmarkRequirement,
   type ExternalEvidenceReceipt,
   ExternalEvidenceReceiptSchema,
   extractCanonicalTreeAnchor,
@@ -17,7 +19,7 @@ import {
   resolveMainRepositoryRoot,
   verifyReceiptSignature,
 } from "../../host/index.ts";
-import { assessExternalReceipt } from "../../kernel/index.ts";
+import { assessExternalReceipt, evaluateBenchmarkRequirement } from "../../kernel/index.ts";
 import {
   AcceptError,
   type AcceptReport,
@@ -30,6 +32,30 @@ import {
 import { isBelayConfigDirty, loadBelayConfig } from "./host.ts";
 import { loadTrustedKeys } from "./keys.ts";
 import { createLocalClock, createLocalHash } from "./runtime.ts";
+
+function mergeBenchmarkAssessment(
+  verdict: AcceptanceVerdict,
+  reasons: readonly string[],
+  requirement: BenchmarkRequirement | undefined,
+  benchmark: AcceptBenchmarkReport | undefined,
+): {
+  readonly verdict: AcceptanceVerdict;
+  readonly reasons: readonly string[];
+  readonly benchmarkFailed: boolean;
+} {
+  if (requirement === undefined) {
+    return { verdict, reasons, benchmarkFailed: false };
+  }
+  const result = evaluateBenchmarkRequirement(requirement, benchmark);
+  if (result.ok) {
+    return { verdict, reasons, benchmarkFailed: false };
+  }
+  return {
+    verdict: verdict === "FAIL" || result.verdict === "FAIL" ? "FAIL" : "BLOCKED",
+    reasons: [...reasons, ...result.reasons],
+    benchmarkFailed: true,
+  };
+}
 
 export interface RunRegisteredProducerAcceptInput {
   readonly ledger: BelayLedger;
@@ -285,6 +311,7 @@ export async function runRegisteredProducerAccept(
       checks,
       durationMs,
       ...(absReport !== undefined ? { logPath: absReport } : {}),
+      ...(report.benchmark !== undefined ? { benchmark: report.benchmark } : {}),
     });
     const assessment = assessExternalReceipt(receipt, {
       scenarioId: scenario.scenarioId,
@@ -295,15 +322,24 @@ export async function runRegisteredProducerAccept(
       requiredChecks: scenario.requiredChecks,
       trustVerified: true,
     });
-    const finalVerdict =
+    let finalVerdict: AcceptanceVerdict =
       exitCode !== 0 && assessment.verdict !== "PASS" ? "FAIL" : assessment.verdict;
-    const finalAssessment =
+    let finalReasons: string[] =
       finalVerdict === assessment.verdict
-        ? assessment
-        : {
-            verdict: finalVerdict,
-            reasons: ["PRODUCER_EXIT_NONZERO", ...assessment.reasons],
-          };
+        ? [...assessment.reasons]
+        : ["PRODUCER_EXIT_NONZERO", ...assessment.reasons];
+    const merged = mergeBenchmarkAssessment(
+      finalVerdict,
+      finalReasons,
+      scenario.benchmarkRequirement,
+      report.benchmark,
+    );
+    finalVerdict = merged.verdict;
+    finalReasons = [...merged.reasons];
+    const finalAssessment = { verdict: finalVerdict, reasons: finalReasons };
+    if (merged.benchmarkFailed) {
+      markVerdict(finalVerdict === "FAIL" ? "FAIL" : "BLOCKED");
+    }
     const receiptDigest = hashCanonicalJson(receipt);
     if (!(input.deferPassPromotion === true && finalVerdict === "PASS")) {
       input.ledger.recordReceiptAndVerdict({
@@ -406,17 +442,24 @@ export async function verifySignedReceiptAccept(
     requiredChecks: scenario.requiredChecks,
     trustVerified: sigCheck.valid && headSha !== null,
   });
+  const merged = mergeBenchmarkAssessment(
+    assessment.verdict,
+    assessment.reasons,
+    scenario.benchmarkRequirement,
+    receipt.benchmark,
+  );
+  const finalAssessment = { verdict: merged.verdict, reasons: merged.reasons };
   const receiptDigest = hashCanonicalJson(receipt);
   const rejectWithoutPersist =
-    assessment.reasons.includes("UNTRUSTED_RECEIPT_SOURCE") ||
-    assessment.reasons.includes("SCENARIO_ID_MISMATCH");
+    finalAssessment.reasons.includes("UNTRUSTED_RECEIPT_SOURCE") ||
+    finalAssessment.reasons.includes("SCENARIO_ID_MISMATCH");
   if (!rejectWithoutPersist) {
     input.ledger.recordReceiptAndVerdict({
       sessionId: input.sessionId,
       scenarioId: scenario.scenarioId,
       receiptDigest,
       receipt,
-      verdict: assessment.verdict,
+      verdict: finalAssessment.verdict,
       treeContentDigest: hashCanonicalJson(extractCanonicalTreeAnchor(fp)),
       nowMs: createLocalClock().nowMs(),
     });
@@ -425,7 +468,7 @@ export async function verifySignedReceiptAccept(
   return {
     receiptDigest,
     signatureValid: sigCheck.valid,
-    assessment,
+    assessment: finalAssessment,
     receipt,
   };
 }

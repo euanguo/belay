@@ -21,6 +21,7 @@ import {
   type BelayConfig,
   canonicalJson,
   DEFAULT_BELAY_CONFIG,
+  extractCanonicalTreeAnchor,
 } from "../src/domain/index.ts";
 import {
   isJobIdentityTrusted,
@@ -242,6 +243,28 @@ function createServiceHarness() {
       totalBytes: 0,
       contentSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     }),
+    verifyTreeInvariant: async (input) => {
+      const reasons: string[] = [];
+      if (defaultFp.treeSha === null) {
+        reasons.push("repository HEAD is unborn (no tree SHA)");
+      } else if (defaultFp.treeSha.toLowerCase() !== input.expectedTreeSha.toLowerCase()) {
+        reasons.push(
+          `treeSha mismatch: expected ${input.expectedTreeSha}, got ${defaultFp.treeSha}`,
+        );
+      }
+      if (defaultFp.dirty) {
+        reasons.push("working tree is dirty (staged, unstaged, or untracked changes present)");
+      }
+      return {
+        ok: reasons.length === 0,
+        expectedTreeSha: input.expectedTreeSha,
+        actualTreeSha: defaultFp.treeSha,
+        dirty: defaultFp.dirty,
+        untrackedCount: 0,
+        actualTreeContentDigest: sha256(canonicalJson(extractCanonicalTreeAnchor(defaultFp))),
+        reasons,
+      };
+    },
   };
 
   const verifier: VerifierPort = {

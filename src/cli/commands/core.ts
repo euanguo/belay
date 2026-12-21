@@ -3,10 +3,15 @@ import type { Command } from "commander";
 import { createLocalHostPort, createLocalHostRouter } from "../../adapters/local/host.ts";
 import { createLocalClock, createLocalHash } from "../../adapters/local/runtime.ts";
 import { createSessionService, formatSessionStatus } from "../../core/index.ts";
+import { type BenchmarkRequirement, BenchmarkRequirementSchema } from "../../domain/index.ts";
 import { readHeadSha } from "../../host/index.ts";
 import { evaluateBranchPromotion } from "../../kernel/index.ts";
 import { CliError, openLedgerLazy, openStoresLazy, resolveRepoContext } from "../shared.ts";
 import { registerDebtCommands } from "./debt.ts";
+
+function collectList(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
 
 export function registerCoreCommands(program: Command): void {
   program
@@ -134,6 +139,19 @@ export function registerCoreCommands(program: Command): void {
     .requiredOption("--title <text>", "Scenario title")
     .requiredOption("--producer <name>", "Expected producer ID")
     .requiredOption("--checks <list>", "Comma-separated required check names")
+    .option("--seam <text>", "Acceptance seam description")
+    .option("--catches <item>", "Failure caught by this scenario (repeatable)", collectList, [])
+    .option(
+      "--misses <item>",
+      "Blind spot not covered by this scenario (repeatable)",
+      collectList,
+      [],
+    )
+    .option("--benchmark-metric <name>", "Benchmark metric name")
+    .option("--benchmark-direction <direction>", "lower | higher")
+    .option("--benchmark-min-samples <int>", "Minimum required benchmark samples")
+    .option("--benchmark-max-spread-pct <num>", "Maximum allowed benchmark spread percent")
+    .option("--benchmark-allow-unchanged", "Allow unchanged benchmark status to pass")
     .option("--repo <path>", "Repository path")
     .action(
       async (opts: {
@@ -141,6 +159,14 @@ export function registerCoreCommands(program: Command): void {
         title: string;
         producer: string;
         checks: string;
+        seam?: string;
+        catches: string[];
+        misses: string[];
+        benchmarkMetric?: string;
+        benchmarkDirection?: string;
+        benchmarkMinSamples?: string;
+        benchmarkMaxSpreadPct?: string;
+        benchmarkAllowUnchanged?: boolean;
         repo?: string;
       }) => {
         const ctx = await resolveRepoContext(opts.repo);
@@ -154,6 +180,34 @@ export function registerCoreCommands(program: Command): void {
             .split(",")
             .map((s) => s.trim())
             .filter(Boolean);
+          const hasAnyBenchmark =
+            opts.benchmarkMetric !== undefined ||
+            opts.benchmarkDirection !== undefined ||
+            opts.benchmarkMinSamples !== undefined ||
+            opts.benchmarkMaxSpreadPct !== undefined ||
+            opts.benchmarkAllowUnchanged === true;
+          let benchmarkRequirement: BenchmarkRequirement | undefined;
+          if (hasAnyBenchmark) {
+            if (
+              opts.benchmarkMetric === undefined ||
+              opts.benchmarkDirection === undefined ||
+              opts.benchmarkMinSamples === undefined
+            ) {
+              throw new CliError(
+                "INVALID_INPUT",
+                "Benchmark flags require --benchmark-metric, --benchmark-direction, and --benchmark-min-samples together.",
+              );
+            }
+            benchmarkRequirement = BenchmarkRequirementSchema.parse({
+              metric: opts.benchmarkMetric,
+              direction: opts.benchmarkDirection,
+              minSamples: Number(opts.benchmarkMinSamples),
+              ...(opts.benchmarkMaxSpreadPct !== undefined
+                ? { maxSpreadPct: Number(opts.benchmarkMaxSpreadPct) }
+                : {}),
+              ...(opts.benchmarkAllowUnchanged === true ? { allowUnchanged: true } : {}),
+            });
+          }
           opened.ledger.putScenario({
             scenarioId: opts.id,
             sessionId: session.sessionId,
@@ -161,11 +215,21 @@ export function registerCoreCommands(program: Command): void {
             title: opts.title,
             expectedProducer: opts.producer,
             requiredChecks,
+            ...(opts.seam !== undefined ? { seam: opts.seam } : {}),
+            ...(opts.catches.length > 0 ? { catches: opts.catches } : {}),
+            ...(opts.misses.length > 0 ? { misses: opts.misses } : {}),
+            ...(benchmarkRequirement !== undefined ? { benchmarkRequirement } : {}),
             verdict: "BLOCKED",
             lastReceiptDigest: null,
             updatedAt: createLocalClock().nowMs(),
           });
-          console.log(`scenario: ${opts.id} [BLOCKED] checks=${requiredChecks.join(",")}`);
+          console.log(
+            `scenario: ${opts.id} [BLOCKED] checks=${requiredChecks.join(",")}${
+              benchmarkRequirement !== undefined
+                ? ` benchmark=${benchmarkRequirement.metric}:${benchmarkRequirement.direction}:min${benchmarkRequirement.minSamples}`
+                : ""
+            }`,
+          );
         } finally {
           opened.close();
         }

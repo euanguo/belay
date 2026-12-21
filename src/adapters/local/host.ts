@@ -27,6 +27,7 @@ import {
   readTreeDiff,
   resolveMainRepositoryRoot,
   rollbackToSha,
+  verifyTreeInvariant,
 } from "../../host/index.ts";
 import type { HostPort, HostRouter } from "../../ports/index.ts";
 
@@ -229,6 +230,7 @@ export function createLocalHostPort(options: LocalHostPortOptions = {}): HostPor
       }),
     readTreeDiff: (input) => readTreeDiff(input),
     readBoundedTextFile: async (input) => readBoundedTextFile(input),
+    verifyTreeInvariant: (input) => verifyTreeInvariant(input),
   };
 }
 

@@ -3,6 +3,7 @@ import type { Command } from "commander";
 import { createLocalHostPort, createLocalHostRouter } from "../../adapters/local/host.ts";
 import { createLocalClock, createLocalHash } from "../../adapters/local/runtime.ts";
 import { createWorkspaceService } from "../../core/index.ts";
+import { ReversibilitySchema } from "../../domain/index.ts";
 import { CliError, openStoresLazy, resolveRepoContext } from "../shared.ts";
 
 /** Lazily imports `lease.ts` so non-DB CLI commands never load `node:sqlite`. */
@@ -118,6 +119,7 @@ export function registerWorkspaceCommands(program: Command): void {
     .requiredOption("-m, --message <msg>", "Commit message")
     .option("--paths <list>", "Comma-separated repo-relative paths/globs to slice")
     .option("--expected-head <sha>", "Optimistic HEAD SHA lock")
+    .option("--reversibility <level>", "two_way | one_way")
     .option("--repo <path>", "Repository path")
     .option("--json", "Emit JSON output")
     .action(
@@ -125,6 +127,7 @@ export function registerWorkspaceCommands(program: Command): void {
         message: string;
         paths?: string;
         expectedHead?: string;
+        reversibility?: string;
         repo?: string;
         json?: boolean;
       }) => {
@@ -155,12 +158,17 @@ export function registerWorkspaceCommands(program: Command): void {
                     .map((p) => p.trim())
                     .filter(Boolean)
                 : undefined;
+              const reversibility =
+                opts.reversibility !== undefined
+                  ? ReversibilitySchema.parse(opts.reversibility)
+                  : undefined;
               return service.commit({
                 sessionId: session.sessionId,
                 repoPath: ctx.repoPath,
                 message: opts.message,
                 ...(paths !== undefined ? { paths } : {}),
                 ...(opts.expectedHead !== undefined ? { expectedHeadSha: opts.expectedHead } : {}),
+                ...(reversibility !== undefined ? { reversibility } : {}),
               });
             },
           );
@@ -173,6 +181,44 @@ export function registerWorkspaceCommands(program: Command): void {
           );
         } finally {
           opened.close();
+        }
+      },
+    );
+
+  ws.command("verify-tree")
+    .description("Verify clean working tree matches expected tree SHA and content digest")
+    .requiredOption("--expected-tree <sha>", "Expected HEAD^{tree} SHA")
+    .option("--expected-content-digest <sha256>", "Expected canonical tree content digest")
+    .option("--repo <path>", "Repository path")
+    .option("--json", "Emit JSON output")
+    .action(
+      async (opts: {
+        expectedTree: string;
+        expectedContentDigest?: string;
+        repo?: string;
+        json?: boolean;
+      }) => {
+        const ctx = await resolveRepoContext(opts.repo);
+        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+        const result = await host.verifyTreeInvariant({
+          repoPath: ctx.repoPath,
+          expectedTreeSha: opts.expectedTree,
+          ...(opts.expectedContentDigest !== undefined
+            ? { expectedTreeContentDigest: opts.expectedContentDigest }
+            : {}),
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(
+            `verify-tree: ok=${result.ok} expected=${result.expectedTreeSha} actual=${result.actualTreeSha ?? "none"} dirty=${result.dirty} untracked=${result.untrackedCount} digest=${result.actualTreeContentDigest}`,
+          );
+          for (const reason of result.reasons) {
+            console.log(`  - ${reason}`);
+          }
+        }
+        if (!result.ok) {
+          process.exitCode = 1;
         }
       },
     );
