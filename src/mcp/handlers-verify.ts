@@ -2,8 +2,17 @@ import {
   runRegisteredProducerAccept,
   verifySignedReceiptAccept,
 } from "../adapters/local/accept.ts";
-import { createLocalClock } from "../adapters/local/runtime.ts";
-import { BelayServiceError, formatKv, formatToonTable } from "../core/index.ts";
+import { createLocalClock, createLocalHash } from "../adapters/local/runtime.ts";
+import {
+  BelayServiceError,
+  formatKv,
+  formatToonTable,
+  recordProtectedViolation,
+  recordProtectedViolationCleared,
+} from "../core/index.ts";
+import { extractCanonicalTreeAnchor } from "../domain/index.ts";
+import { hashCanonicalJson } from "../host/index.ts";
+import { resolveNativeRealPath } from "../host/support/fs-safe.ts";
 import { emitAci, getAction, type HandlerContext, resolveSession } from "./handler-ctx.ts";
 import {
   VerifyAcceptRunSchema,
@@ -16,6 +25,14 @@ import {
   VerifyScenarioListSchema,
 } from "./schemas.ts";
 
+function normalizeRepoPath(targetPath: string): string {
+  try {
+    return resolveNativeRealPath(targetPath);
+  } catch {
+    return targetPath;
+  }
+}
+
 export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): Promise<string> {
   const rt = await ctx.getRuntime();
   const action = getAction(rawArgs);
@@ -24,7 +41,8 @@ export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): P
     const latest =
       args.sessionId !== undefined
         ? resolveSession(rt.stores, ctx.repoCtx.canonicalRepoRoot, args.sessionId)
-        : rt.stores.ledger.getLatestSession(ctx.repoCtx.canonicalRepoRoot);
+        : (rt.stores.ledger.listActiveSessions(ctx.repoCtx.canonicalRepoRoot)[0] ??
+          rt.stores.ledger.getLatestSession(ctx.repoCtx.canonicalRepoRoot));
     const baseRef = args.baseRef ?? latest?.baseSha ?? null;
     const trusted = await rt.host.loadTrustedConfig({ repoPath: ctx.repoCtx.repoPath, baseRef });
     const report = await rt.host.evaluateAntiGoodhart({
@@ -34,6 +52,45 @@ export async function handleVerifyTool(ctx: HandlerContext, rawArgs: unknown): P
       ...(args.scopeGlobs !== undefined ? { scopeGlobs: args.scopeGlobs } : {}),
       strictLangs: args.strictLangs === true,
     });
+    if (latest !== null) {
+      const fp = await rt.host.captureFingerprint({ repoPath: ctx.repoCtx.repoPath });
+      const treeContentDigest = hashCanonicalJson(extractCanonicalTreeAnchor(fp));
+      const violationCtx = {
+        stores: rt.stores,
+        clock: createLocalClock(),
+        hash: createLocalHash(),
+      };
+      const protectedPaths = report.findings
+        .filter((finding) => finding.ruleId === "protected_path")
+        .map((finding) => finding.path);
+      const isMainRepo =
+        ctx.repoCtx.isGitRepo &&
+        normalizeRepoPath(ctx.repoCtx.repoPath) ===
+          normalizeRepoPath(ctx.repoCtx.canonicalRepoRoot);
+      const canClear =
+        isMainRepo &&
+        args.baseRef === undefined &&
+        args.scopeGlobs === undefined &&
+        latest.status === "active";
+      if (protectedPaths.length > 0) {
+        recordProtectedViolation(violationCtx, {
+          sessionId: latest.sessionId,
+          repoPath: latest.repoPath,
+          headSha: fp.headSha,
+          treeContentDigest,
+          paths: protectedPaths,
+          source: "audit",
+        });
+      } else if (canClear) {
+        recordProtectedViolationCleared(violationCtx, {
+          sessionId: latest.sessionId,
+          repoPath: latest.repoPath,
+          headSha: fp.headSha,
+          treeContentDigest,
+          source: "audit",
+        });
+      }
+    }
     const summary = formatKv([
       ["base", report.baseRef ?? "unborn"],
       ["has_blocking", report.hasBlocking],

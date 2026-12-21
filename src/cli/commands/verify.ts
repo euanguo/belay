@@ -1,10 +1,13 @@
+import { existsSync } from "node:fs";
 import type { Command } from "commander";
-import { loadBelayConfig } from "../../adapters/local/host.ts";
+import { isBelayConfigDirty, loadBelayConfig } from "../../adapters/local/host.ts";
 import {
   captureArtifactFingerprint,
   evaluateAntiGoodhart,
   hashArtifactFingerprint,
+  readHeadSha,
 } from "../../host/index.ts";
+import { clearHookProtectedViolation, recordHookProtectedViolation } from "../hook-protected.ts";
 import { detectDefaultAuditBase, resolveRepoContext } from "../shared.ts";
 import { registerAcceptCommands } from "./accept.ts";
 import { registerKeysCommands } from "./keys.ts";
@@ -55,8 +58,21 @@ export function registerVerifyCommands(program: Command): void {
         json?: boolean;
       }) => {
         const ctx = await resolveRepoContext(opts.repo);
-        const config = loadBelayConfig(ctx.repoPath);
-        const baseRef = opts.base ?? (await detectDefaultAuditBase(ctx));
+        const defaultBase = await detectDefaultAuditBase(ctx);
+        const baseRef = opts.base ?? defaultBase;
+        const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
+        const configDirty =
+          ctx.isGitRepo && (await isBelayConfigDirty(ctx.repoPath, defaultBase ?? headSha));
+        const hasDb = existsSync(ctx.dbPath);
+        let config: ReturnType<typeof loadBelayConfig>;
+        try {
+          config = loadBelayConfig(ctx.repoPath);
+        } catch (error) {
+          if (hasDb && configDirty) {
+            await recordHookProtectedViolation(ctx, ctx.repoPath, [".belay/config.json"], "audit");
+          }
+          throw error;
+        }
         const report = await evaluateAntiGoodhart({
           repoPath: ctx.repoPath,
           ...(baseRef !== undefined ? { baseRef } : {}),
@@ -64,6 +80,24 @@ export function registerVerifyCommands(program: Command): void {
           ...(opts.scope.length > 0 ? { scopeGlobs: opts.scope } : {}),
           strictLangs: opts.strictLangs === true,
         });
+        const protectedPaths = report.findings
+          .filter((finding) => finding.ruleId === "protected_path")
+          .map((finding) => finding.path);
+        if (hasDb) {
+          const violationPaths = [
+            ...new Set([...(configDirty ? [".belay/config.json"] : []), ...protectedPaths]),
+          ].sort();
+          if (violationPaths.length > 0) {
+            await recordHookProtectedViolation(ctx, ctx.repoPath, violationPaths, "audit");
+          } else if (
+            opts.base === undefined &&
+            opts.scope.length === 0 &&
+            ctx.isGitRepo &&
+            ctx.repoPath === ctx.canonicalRepoRoot
+          ) {
+            await clearHookProtectedViolation(ctx, ctx.repoPath, "audit");
+          }
+        }
         if (opts.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {

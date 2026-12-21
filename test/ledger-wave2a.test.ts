@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { openLocalSqlite } from "../src/adapters/local/sqlite.ts";
-import { createBelayStores } from "../src/core/index.ts";
+import { BELAY_LOCAL_SCHEMA_VERSION, createBelayStores } from "../src/core/index.ts";
 import type { SqlDatabaseLike } from "../src/ports/index.ts";
 
 function shaHex(fill: string): string {
@@ -76,6 +79,7 @@ function runWave2aContract(db: SqlDatabaseLike): void {
     jobId: "job_1",
     headSha: null,
     treeFingerprintDigest: shaHex("a"),
+    treeContentDigest: shaHex("d"),
     commands: ["npm test", ["node", "-v"]],
     commandsDigest: shaHex("c"),
     commandResults: [],
@@ -133,6 +137,8 @@ function runWave2aContract(db: SqlDatabaseLike): void {
       snapshotTreeSha: "3".repeat(40),
       headSha: "2".repeat(40),
       treeFingerprintDigest: shaHex("b"),
+      treeContentDigest: shaHex("e"),
+      minBlockingSeverity: "P1",
       requiredSeats: ["seat-a", "seat-b"],
       rubricVersion: "v1-5class",
       softTimeoutMin: 10,
@@ -148,6 +154,7 @@ function runWave2aContract(db: SqlDatabaseLike): void {
         seatKey: "seat-a",
         providerId: "prov-a",
         model: "model-a",
+        vendorFamily: null,
         status: "running",
         actorId: null,
         nonceHash: hash1,
@@ -163,6 +170,7 @@ function runWave2aContract(db: SqlDatabaseLike): void {
         seatKey: "seat-b",
         providerId: "prov-b",
         model: "model-b",
+        vendorFamily: null,
         status: "running",
         actorId: null,
         nonceHash: hash2,
@@ -410,6 +418,107 @@ describe("Wave 2A durable ledger dual-driver contract", () => {
           )
           .run(validHash);
       }, /UNIQUE constraint failed/u);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("sets user_version on fresh DB, enables recursive_triggers, and fails closed on old v1 DB", () => {
+    const fresh = openLocalSqlite(":memory:");
+    try {
+      const versionRow = fresh.db.prepare("PRAGMA user_version").get() as {
+        readonly user_version?: unknown;
+      };
+      assert.equal(Number(versionRow.user_version), BELAY_LOCAL_SCHEMA_VERSION);
+      const triggersRow = fresh.db.prepare("PRAGMA recursive_triggers").get() as {
+        readonly recursive_triggers?: unknown;
+      };
+      assert.equal(Number(triggersRow.recursive_triggers), 1);
+    } finally {
+      fresh.close();
+    }
+
+    const dir = mkdtempSync(path.join(tmpdir(), "belay-schema-wall-"));
+    const dbPath = path.join(dir, "belay.db");
+    try {
+      const initial = openLocalSqlite(dbPath);
+      const stores = createBelayStores(initial.db);
+      stores.init();
+      initial.db.exec("PRAGMA user_version = 0;");
+      initial.close();
+
+      assert.throws(
+        () => openLocalSqlite(dbPath),
+        /BELAY_DB_SCHEMA_OUTDATED: local ledger ".*belay\.db" uses schema v0 \(expected v2\)\. Remove .* \(and -wal\/-shm\) to initialize a clean ledger\./u,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on newer future schema versions with BELAY_DB_SCHEMA_INCOMPATIBLE", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "belay-schema-future-"));
+    const dbPath = path.join(dir, "belay.db");
+    try {
+      const newer = openLocalSqlite(dbPath);
+      const stores = createBelayStores(newer.db);
+      stores.init();
+      newer.db.exec("PRAGMA user_version = 99;");
+      newer.close();
+      assert.throws(
+        () => openLocalSqlite(dbPath),
+        /BELAY_DB_SCHEMA_INCOMPATIBLE: local ledger ".*belay\.db" uses newer schema v99 \(this build supports v2\)/u,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates belay_loop_state rows by (session_id, scope)", () => {
+    const handle = openLocalSqlite(":memory:");
+    try {
+      const stores = createBelayStores(handle.db);
+      stores.init();
+      const sessionId = "ses_loopscope01";
+      stores.ledger.putSession({
+        sessionId,
+        repoPath: "/repos/x",
+        targetBranch: "main",
+        title: "Loop scope",
+        status: "active",
+        baseSha: null,
+        checkpointSha: null,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      stores.loop.putLoopState({
+        sessionId,
+        stateJson: '{"mode":"loop"}',
+        updatedAt: 10,
+      });
+      stores.loop.putLoopState({
+        sessionId,
+        scope: "interactive",
+        stateJson: '{"mode":"interactive"}',
+        updatedAt: 11,
+      });
+      assert.equal(stores.loop.getLoopState(sessionId)?.stateJson, '{"mode":"loop"}');
+      assert.equal(stores.loop.getLoopState(sessionId, "loop")?.stateJson, '{"mode":"loop"}');
+      assert.equal(
+        stores.loop.getLoopState(sessionId, "interactive")?.stateJson,
+        '{"mode":"interactive"}',
+      );
+      stores.loop.putLoopState({
+        sessionId,
+        scope: "loop",
+        stateJson: '{"mode":"loop-updated"}',
+        updatedAt: 12,
+      });
+      assert.equal(stores.loop.getLoopState(sessionId)?.stateJson, '{"mode":"loop-updated"}');
+      assert.equal(
+        stores.loop.getLoopState(sessionId, "interactive")?.stateJson,
+        '{"mode":"interactive"}',
+      );
     } finally {
       handle.close();
     }

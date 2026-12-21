@@ -17,6 +17,7 @@ import { describe, it } from "node:test";
 import {
   BelayConfigSchema,
   DEFAULT_BELAY_CONFIG,
+  extractCanonicalTreeAnchor,
   resolveEffectiveProtectedGlobs,
 } from "../src/domain/index.ts";
 import {
@@ -36,7 +37,11 @@ import {
   runGit,
 } from "../src/host/git/run-git.ts";
 import { ensureEmptyHooksDir, isInsideRoot, writeFileAtomic } from "../src/host/support/fs-safe.ts";
-import { hashArtifactFingerprint, hashFileSha256 } from "../src/host/support/hash.ts";
+import {
+  hashArtifactFingerprint,
+  hashCanonicalJson,
+  hashFileSha256,
+} from "../src/host/support/hash.ts";
 import { isProtectedPath, matchesAnyGlob } from "../src/host/support/scope.ts";
 
 function makeTempDir(prefix: string): string {
@@ -307,6 +312,57 @@ describe("hardened host/git/*", () => {
       assert.equal(typeof hashes[".gitignore"], "string");
       assert.equal(hashes["missing.txt"], null);
       assert.throws(() => captureScopedFileHashes(repo, ["../escape.txt"]));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps CanonicalTreeContentAnchor invariant to ignored/meta/head noise but sensitive to tree content", async () => {
+    const repo = makeTempDir("belay-git-anchor-");
+    try {
+      initRawRepo(repo);
+      writeFileSync(path.join(repo, ".gitignore"), "dist/\n", "utf8");
+      commitFile(repo, ".gitignore", "dist/\n", "gitignore");
+      commitFile(repo, "README.md", "hello\n", "initial");
+
+      const digestOf = (fp: Awaited<ReturnType<typeof captureArtifactFingerprint>>): string =>
+        hashCanonicalJson(extractCanonicalTreeAnchor(fp));
+
+      const fp0 = await captureArtifactFingerprint(repo);
+      const digest0 = digestOf(fp0);
+
+      mkdirSync(path.join(repo, "dist"), { recursive: true });
+      writeFileSync(path.join(repo, "dist/out.js"), "console.log(1);\n", "utf8");
+      const fpIgnored = await captureArtifactFingerprint(repo);
+      assert.notEqual(fpIgnored.ignoredDigest, fp0.ignoredDigest);
+      assert.equal(digestOf(fpIgnored), digest0);
+
+      execFileSync("git", ["checkout", "-b", "feat/other"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "anchor.test", "changed"], { cwd: repo, stdio: "ignore" });
+      const fpMeta = await captureArtifactFingerprint(repo);
+      assert.notEqual(fpMeta.gitMetaDigest, fp0.gitMetaDigest);
+      assert.equal(digestOf(fpMeta), digest0);
+
+      execFileSync("git", ["commit", "--allow-empty", "-m", "empty"], {
+        cwd: repo,
+        stdio: "ignore",
+      });
+      const fpEmptyCommit = await captureArtifactFingerprint(repo);
+      assert.notEqual(fpEmptyCommit.headSha, fp0.headSha);
+      assert.equal(digestOf(fpEmptyCommit), digest0);
+
+      writeFileSync(path.join(repo, "README.md"), "changed\n", "utf8");
+      const fpTracked = await captureArtifactFingerprint(repo);
+      assert.notEqual(digestOf(fpTracked), digest0);
+
+      writeFileSync(path.join(repo, "README.md"), "hello\n", "utf8");
+      const fpRestored = await captureArtifactFingerprint(repo);
+      assert.equal(digestOf(fpRestored), digest0);
+
+      writeFileSync(path.join(repo, "untracked.txt"), "new\n", "utf8");
+      const fpUntracked = await captureArtifactFingerprint(repo);
+      assert.notEqual(fpUntracked.untrackedDigest, fpRestored.untrackedDigest);
+      assert.notEqual(digestOf(fpUntracked), digest0);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

@@ -58,11 +58,19 @@ JSON on `stdin`, JSON on `stdout`, zero warning noise on `stderr`/`stdout` on su
 | `pre-edit` | `protectedGlobs` (incl. `.belay/**`), active `scopeGlobs`, and repo/session lease contention | `{ decision: "allow" \| "deny", reason?: string }` |
 | `post-edit` | Single-file `@ast-grep/napi` scan (target `< 100 ms`) | `{ decision: "allow", warnings: AntiGoodhartFinding[] }` |
 | `pre-commit` | Full `audit` (scrubbed `GIT_*` env!) + open `(repoPath, targetBranch)` debt check | Exit `0` allow / Exit `1` deny with compact lines |
+| `stop` | Active-session blocker sweep: scenarios, gates (incl. `gate_failed` / stale gates), findings, open debts, running rounds, `loop`/`interactive` breakers, protected violations, and uncleaned `active`/`merged` worktrees; explicit `--session` / `BELAY_SESSION_ID` must be active in the canonical repo | JSON `{ decision: "allow" \| "deny", reason?: string, blockers?: string[], next?: string }` (always fail-closed JSON on errors) |
+
+### Status, `stale_scenario`, and Live-Tree Consistency (Wave E1a)
+- `belay status`, MCP `belay_session(status)`, and `belay://status` render from the same `inspectLiveSessionStatus` truth source against the live working tree.
+- Scenario PASS receipts and passed gate ledgers are anchored to live tree content digests. If the live tree drifts, status reports `stale_scenario` / `stale_gate` (and `stale_gates`) instead of trusting older PASS evidence.
+- Cancelled or still-running gate ledgers are skipped when selecting the latest terminal ledger per tier, so they never mask an earlier failed/timed-out or stale gate.
+- Active `protected_violation` events (including dirty `.belay/config.json`) and `protected_violation_cleared` are resolved outside the 200-event window; only a clean canonical main-repo audit with no `--base`/`--scope` override may clear them.
+- `belay hook stop` blocks on unresolved blockers including `gate_failed` and `stale_scenario`, and always emits the JSON decision envelope even when repo/ledger resolution fails.
 
 ## 4. Entrypoints & CLI Surface (`dist/{cli,mcp,loop}/index.js`)
 
 - `package.json#bin`: `belay` → `dist/cli/index.js`, `belay-mcp` → `dist/mcp/index.js`, `belay-loop` → `dist/loop/index.js`.
 - **Wave 0 (done)**: `init`, `status`, `scenario add|list`, `debt add|list|resolve`, `promote-check`, `doctor`.
 - **Wave 1 (done, `commander`)**: `fingerprint`, `audit [--base <ref>] [--scope ...] [--strict-langs]`, `skill list|audit [path] [--strict]`, `accept run --scenario <id> --producer <id>`, `accept verify --scenario <id> --receipt <path>`, `keys init|list|add` (writes `~/.config/belay/trusted-keys.json`), hardened `debt add`/`debt resolve`.
-- **Wave 2B (done)**: `gate run|status|cancel`, `review start|status|cancel|findings|dispute`, `workspace ...`, `hook pre-edit|post-edit|pre-commit`.
+- **Wave 2B (done)**: `gate run|status|cancel`, `review start|status|cancel|findings|dispute`, `workspace ...`, `hook pre-edit|post-edit|pre-commit|stop` (Wave E1a adds `stop`).
 - **Wave 3 (done)**: `loop run [--max-iterations N]`, `loop status`, `loop reset-breaker` (requires `AuthorityPort`).

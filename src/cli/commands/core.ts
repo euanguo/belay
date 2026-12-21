@@ -1,8 +1,11 @@
+import path from "node:path";
 import type { Command } from "commander";
+import { createLocalHostPort, createLocalHostRouter } from "../../adapters/local/host.ts";
 import { createLocalClock, createLocalHash } from "../../adapters/local/runtime.ts";
+import { createSessionService, formatSessionStatus } from "../../core/index.ts";
 import { readHeadSha } from "../../host/index.ts";
 import { evaluateBranchPromotion } from "../../kernel/index.ts";
-import { CliError, openLedgerLazy, resolveRepoContext } from "../shared.ts";
+import { CliError, openLedgerLazy, openStoresLazy, resolveRepoContext } from "../shared.ts";
 import { registerDebtCommands } from "./debt.ts";
 
 export function registerCoreCommands(program: Command): void {
@@ -70,39 +73,46 @@ export function registerCoreCommands(program: Command): void {
 
   program
     .command("status")
-    .description("Show active session status, scenario verdicts, and open branch debt")
+    .description("Show live session status, scenario verdicts, gates, violations, and debts")
     .option("--repo <path>", "Repository path")
     .option("--json", "Emit JSON output")
     .action(async (opts: { repo?: string; json?: boolean }) => {
       const ctx = await resolveRepoContext(opts.repo);
-      const opened = await openLedgerLazy(ctx.dbPath);
+      const opened = await openStoresLazy(ctx.dbPath);
       try {
-        const session = opened.ledger.getLatestSession(ctx.canonicalRepoRoot);
-        if (!session) {
+        const latest = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
+        if (!latest) {
           throw new CliError("NO_SESSION", "run `belay init` first.");
         }
-        const scenarios = opened.ledger.listScenarios(session.sessionId);
-        const debts = opened.ledger.listDebts({
-          repoPath: ctx.canonicalRepoRoot,
-          targetBranch: session.targetBranch,
-          onlyOpen: true,
+        const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+        const sessionService = createSessionService({
+          stores: opened.stores,
+          hostRouter: createLocalHostRouter(host),
+          clock: createLocalClock(),
+          hash: createLocalHash(),
         });
-        const passCount = scenarios.filter((s) => s.verdict === "PASS").length;
-        const failCount = scenarios.filter((s) => s.verdict === "FAIL").length;
-        const blockedCount = scenarios.filter((s) => s.verdict === "BLOCKED").length;
-        const promo = evaluateBranchPromotion({
-          debts,
-          repoPath: ctx.canonicalRepoRoot,
-          targetBranch: session.targetBranch,
-        });
+        const live = await sessionService.inspectLiveStatus({ sessionId: latest.sessionId });
         if (opts.json) {
           console.log(
             JSON.stringify(
               {
-                session,
-                auditStatus: promo.auditStatus,
-                scenarios: { pass: passCount, fail: failCount, blocked: blockedCount },
-                openDebts: debts.length,
+                session: live.session,
+                auditStatus: live.auditStatus,
+                scenarios: live.scenarioCounts,
+                staleScenarioIds: live.staleScenarioIds,
+                stale_gates: live.staleGateTiers,
+                protected_violations: live.protectedViolations,
+                blocking_findings: live.openBlockingFindings,
+                open_debts: live.openDebts.length,
+                openDebts: live.openDebts.length,
+                openDebtRecords: live.openDebts,
+                active_rounds: live.activeRounds.length,
+                active_worktrees: live.activeWorktrees.length,
+                breaker: live.breaker,
+                hostId: live.hostId,
+                liveTreeContentDigest: live.liveTreeContentDigest,
+                liveTreeFingerprintDigest: live.liveTreeFingerprintDigest,
+                effectiveMinBlockingSeverity: live.effectiveMinBlockingSeverity,
               },
               null,
               2,
@@ -110,13 +120,7 @@ export function registerCoreCommands(program: Command): void {
           );
           return;
         }
-        console.log(
-          [
-            `session: ${session.sessionId} [${session.status}] audit=${promo.auditStatus} branch=${session.targetBranch}`,
-            `scenarios: PASS=${passCount} FAIL=${failCount} BLOCKED=${blockedCount} (total=${scenarios.length})`,
-            `open_debts: ${debts.length}`,
-          ].join("\n"),
-        );
+        console.log(formatSessionStatus(live));
       } finally {
         opened.close();
       }
@@ -199,19 +203,19 @@ export function registerCoreCommands(program: Command): void {
 
   program
     .command("promote-check")
-    .description("Verify zero open deferred debts remain on the target branch")
+    .description("Verify debt admission and live audit status for the target branch")
     .option("--repo <path>", "Repository path")
     .option("--branch <name>", "Target branch override")
     .action(async (opts: { repo?: string; branch?: string }) => {
       const ctx = await resolveRepoContext(opts.repo);
-      const opened = await openLedgerLazy(ctx.dbPath);
+      const opened = await openStoresLazy(ctx.dbPath);
       try {
-        const session = opened.ledger.getLatestSession(ctx.canonicalRepoRoot);
+        const session = opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
         const branch = opts.branch ?? session?.targetBranch;
         if (!branch) {
           throw new CliError("NO_SESSION", "run `belay init` or pass --branch <name>.");
         }
-        const debts = opened.ledger.listDebts({
+        const debts = opened.stores.ledger.listDebts({
           repoPath: ctx.canonicalRepoRoot,
           targetBranch: branch,
         });
@@ -220,8 +224,26 @@ export function registerCoreCommands(program: Command): void {
           repoPath: ctx.canonicalRepoRoot,
           targetBranch: branch,
         });
+        const activeSession =
+          opened.stores.ledger.listActiveSessions(ctx.canonicalRepoRoot)[0] ?? null;
+        const sessionForStatus =
+          activeSession ?? opened.stores.ledger.getLatestSession(ctx.canonicalRepoRoot);
+        let auditStatus = promo.auditStatus;
+        if (sessionForStatus !== null) {
+          const host = createLocalHostPort({ hostDataDir: path.dirname(ctx.dbPath) });
+          const sessionService = createSessionService({
+            stores: opened.stores,
+            hostRouter: createLocalHostRouter(host),
+            clock: createLocalClock(),
+            hash: createLocalHash(),
+          });
+          const live = await sessionService.inspectLiveStatus({
+            sessionId: sessionForStatus.sessionId,
+          });
+          auditStatus = live.auditStatus;
+        }
         console.log(
-          `promote: allowed=${promo.allowed} audit=${promo.auditStatus}${
+          `promote: allowed=${promo.allowed} debt_admission=${promo.allowed ? "admitted" : "blocked"} audit=${auditStatus}${
             promo.blockingDebtIds.length ? ` blocking=${promo.blockingDebtIds.join(",")}` : ""
           }`,
         );

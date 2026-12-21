@@ -2,13 +2,23 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AntiGoodhartReport, DebtRecord, ReviewFindingRecord } from "../src/domain/index.ts";
 import {
+  countOpenBySeverity,
   deriveCanonicalFindingKey,
   evaluateCommitReadiness,
   isBlockingFinding,
   reduceReviewRound,
+  tightenMinBlockingSeverity,
 } from "../src/kernel/index.ts";
 
 describe("kernel finding-reducer", () => {
+  it("tightens minBlockingSeverity monotonically (higher rank blocks wider range)", () => {
+    assert.equal(tightenMinBlockingSeverity("P1", "P2"), "P2");
+    assert.equal(tightenMinBlockingSeverity("P2", "P1"), "P2");
+    assert.equal(tightenMinBlockingSeverity("P0", "P1"), "P1");
+    assert.equal(tightenMinBlockingSeverity("P2", "P0"), "P2");
+    assert.equal(tightenMinBlockingSeverity("P1", "P1"), "P1");
+  });
+
   it("deduplicates cross-seat findings, never downgrades P0, and merges evidence", () => {
     const result = reduceReviewRound({
       sessionId: "ses_abcdef123456",
@@ -207,6 +217,127 @@ describe("kernel finding-reducer", () => {
     assert.equal(isBlockingFinding({ severity: "P0", status: "disputed" }), true);
     assert.equal(isBlockingFinding({ severity: "P3", status: "open" }), false);
   });
+
+  it("blocks disputed P2 when minBlockingSeverity is P2 and counts it", () => {
+    assert.equal(isBlockingFinding({ severity: "P2", status: "disputed" }), false);
+    assert.equal(isBlockingFinding({ severity: "P2", status: "disputed" }, "P2"), true);
+    assert.equal(isBlockingFinding({ severity: "P3", status: "open" }, "P2"), false);
+    const findings = [
+      { severity: "P2", status: "disputed" },
+      { severity: "P1", status: "disputed" },
+    ] as const;
+    const defaultCounts = countOpenBySeverity(findings);
+    assert.equal(defaultCounts.openP1, 1);
+    assert.equal(defaultCounts.openP2, 0);
+    const p2Counts = countOpenBySeverity(findings, "P2");
+    assert.equal(p2Counts.openP1, 1);
+    assert.equal(p2Counts.openP2, 1);
+
+    const disputedP2: ReviewFindingRecord = {
+      findingKey: "p2-disputed",
+      sessionId: "ses_abcdef123456",
+      roundId: "rvr_round00001",
+      defectClass: "auth",
+      severity: "P2",
+      status: "disputed",
+      title: "Disputed P2",
+      detail: "Still unresolved",
+      file: "src/a.ts",
+      line: 1,
+      symbol: null,
+      evidence: [],
+      raisedBy: ["seat-a"],
+      disputeCount: 1,
+      disputeReason: "not fixed yet",
+      closureProof: null,
+      closedBy: null,
+      updatedAt: 1,
+    };
+    const reduced = reduceReviewRound({
+      sessionId: "ses_abcdef123456",
+      roundId: "rvr_round00002",
+      existing: [disputedP2],
+      requiredSeats: ["seat-a"],
+      seatStatuses: { "seat-a": "submitted" },
+      minBlockingSeverity: "P2",
+      submissions: [{ seatKey: "seat-a", findings: [], closures: [] }],
+      now: 2,
+    });
+    assert.equal(reduced.openBlocking, 1);
+    assert.equal(reduced.openP2, 1);
+    assert.equal(reduced.roundStatus, "failed");
+  });
+
+  it("rejects stale_head_closure for P0 and P1 on same HEAD or unchanged tree content", () => {
+    for (const severity of ["P0", "P1"] as const) {
+      const findingKey = `prior-${severity.toLowerCase()}`;
+      const prior: ReviewFindingRecord = {
+        findingKey,
+        sessionId: "ses_abcdef123456",
+        roundId: "rvr_round00001",
+        defectClass: "auth",
+        severity,
+        status: "open",
+        title: `Prior ${severity}`,
+        detail: "Needs proof of fix",
+        file: "src/a.ts",
+        line: 1,
+        symbol: null,
+        evidence: [],
+        raisedBy: ["seat-a"],
+        disputeCount: 0,
+        disputeReason: null,
+        closureProof: null,
+        closedBy: null,
+        updatedAt: 1,
+      };
+      const baseInput = {
+        sessionId: "ses_abcdef123456",
+        roundId: "rvr_round00002",
+        existing: [prior],
+        requiredSeats: ["seat-a"],
+        seatStatuses: { "seat-a": "submitted" as const },
+        findingCreatedHeadShas: { [findingKey]: "1".repeat(40) },
+        findingCreatedTreeContentDigests: { [findingKey]: "a".repeat(64) },
+        now: 2,
+        submissions: [
+          {
+            seatKey: "seat-a",
+            findings: [],
+            closures: [{ findingKey, proof: "verified fixed with complete proof" }],
+          },
+        ],
+      };
+
+      // Same HEAD with dirty working-tree change is rejected.
+      const sameHead = reduceReviewRound({
+        ...baseInput,
+        roundHeadSha: "1".repeat(40),
+        roundTreeContentDigest: "b".repeat(64),
+      });
+      assert.equal(sameHead.rejectedClosures[0]?.reason, "stale_head_closure");
+      assert.equal(sameHead.findings[0]?.status, "open");
+
+      // New HEAD (empty commit) with identical tree content is rejected.
+      const sameTree = reduceReviewRound({
+        ...baseInput,
+        roundHeadSha: "2".repeat(40),
+        roundTreeContentDigest: "a".repeat(64),
+      });
+      assert.equal(sameTree.rejectedClosures[0]?.reason, "stale_head_closure");
+      assert.equal(sameTree.findings[0]?.status, "open");
+
+      // New HEAD plus real tree content delta is allowed.
+      const realDelta = reduceReviewRound({
+        ...baseInput,
+        roundHeadSha: "2".repeat(40),
+        roundTreeContentDigest: "b".repeat(64),
+      });
+      assert.equal(realDelta.rejectedClosures.length, 0);
+      assert.equal(realDelta.findings[0]?.status, "closed");
+      assert.equal(realDelta.roundStatus, "passed");
+    }
+  });
 });
 
 describe("kernel commit-guard", () => {
@@ -381,5 +512,67 @@ describe("kernel commit-guard", () => {
     });
     assert.equal(blockedByReview.ok, false);
     assert.equal(blockedByReview.code, "OPEN_BLOCKING_FINDINGS");
+
+    const disputedP2: ReviewFindingRecord = {
+      ...openP1,
+      findingKey: "auth:src_a_ts:p2",
+      severity: "P2",
+      status: "disputed",
+      disputeReason: "not fixed yet",
+    };
+    const defaultAllowsP2 = evaluateCommitReadiness({
+      message: "feat: ship",
+      repoPath: "/repo",
+      targetBranch: "main",
+      actualHeadSha: "a".repeat(40),
+      antiGoodhart: cleanReport,
+      reviewFindings: [disputedP2],
+    });
+    assert.equal(defaultAllowsP2.ok, true);
+    const p2Blocks = evaluateCommitReadiness({
+      message: "feat: ship",
+      repoPath: "/repo",
+      targetBranch: "main",
+      actualHeadSha: "a".repeat(40),
+      antiGoodhart: cleanReport,
+      reviewFindings: [disputedP2],
+      minBlockingSeverity: "P2",
+    });
+    assert.equal(p2Blocks.ok, false);
+    assert.equal(p2Blocks.code, "OPEN_BLOCKING_FINDINGS");
+  });
+  it("aligns Anti-Goodhart severity blocking with minBlockingSeverity", () => {
+    const p2Report: AntiGoodhartReport = {
+      baseRef: "HEAD",
+      hasBlocking: true,
+      degradedLanguages: [],
+      findings: [
+        {
+          ruleId: "assertions_reduced",
+          severity: "P2",
+          path: "test/refactor.test.ts",
+          evidence: "collapsed repeated assertions",
+          suggestion: "preserve assertions",
+        },
+      ],
+    };
+    const defaultDecision = evaluateCommitReadiness({
+      message: "feat: p2 report",
+      repoPath: "/repo",
+      targetBranch: "main",
+      actualHeadSha: "a".repeat(40),
+      antiGoodhart: p2Report,
+    });
+    assert.equal(defaultDecision.ok, true);
+    const p2Decision = evaluateCommitReadiness({
+      message: "feat: p2 report",
+      repoPath: "/repo",
+      targetBranch: "main",
+      actualHeadSha: "a".repeat(40),
+      antiGoodhart: p2Report,
+      minBlockingSeverity: "P2",
+    });
+    assert.equal(p2Decision.ok, false);
+    assert.equal(p2Decision.code, "ANTI_GOODHART_FAILED");
   });
 });

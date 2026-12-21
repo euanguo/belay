@@ -1,7 +1,13 @@
 import { runRegisteredProducerAccept } from "../adapters/local/accept.ts";
 import type { BelayStores, StoredWorktreeRecord, WorkspaceService } from "../core/index.ts";
-import type { AcceptanceScenario, BelayConfig, SessionRecord } from "../domain/index.ts";
-import { readHeadSha, runGit } from "../host/index.ts";
+import {
+  type AcceptanceScenario,
+  type BelayConfig,
+  extractCanonicalTreeAnchor,
+  type MinBlockingSeverity,
+  type SessionRecord,
+} from "../domain/index.ts";
+import { hashCanonicalJson, readHeadSha, runGit } from "../host/index.ts";
 import {
   type CircuitBreakerState,
   computeProgressDigest,
@@ -88,6 +94,63 @@ export async function findNextUnmergedScenario(
   return { total: scenarios.length, next: null };
 }
 
+export async function revalidateScenariosOnFinalTree(input: {
+  readonly stores: BelayStores;
+  readonly host: HostPort;
+  readonly clock: ClockPort;
+  readonly repoPath: string;
+  readonly session: SessionRecord;
+  readonly canonicalRepoRoot: string;
+  readonly dbPath: string;
+}): Promise<{ readonly allPassed: boolean; readonly failedScenarioIds: readonly string[] }> {
+  const scenarios = input.stores.ledger.listScenarios(input.session.sessionId);
+  if (scenarios.length === 0) {
+    return { allPassed: true, failedScenarioIds: [] };
+  }
+  const finalFp = await input.host.captureFingerprint({ repoPath: input.repoPath });
+  const finalTreeContentDigest = hashCanonicalJson(
+    extractCanonicalTreeAnchor(finalFp),
+  ).toLowerCase();
+  const failedScenarioIds: string[] = [];
+  for (const scenario of scenarios) {
+    if (scenario.verdict !== "PASS") {
+      failedScenarioIds.push(scenario.scenarioId);
+      continue;
+    }
+    const receipt =
+      scenario.lastReceiptDigest !== null
+        ? input.stores.ledger.getReceiptByDigest(scenario.lastReceiptDigest)
+        : null;
+    if (receipt?.treeContentDigest?.toLowerCase() === finalTreeContentDigest) continue;
+    try {
+      const res = await runRegisteredProducerAccept({
+        ledger: input.stores.ledger,
+        sessionId: input.session.sessionId,
+        sessionBaseSha: input.session.baseSha,
+        repoPath: input.repoPath,
+        isGitRepo: true,
+        scenarioId: scenario.scenarioId,
+        producerId: scenario.expectedProducer,
+        canonicalRepoRoot: input.canonicalRepoRoot,
+        dbPath: input.dbPath,
+        ownerPid: process.pid,
+      });
+      if (res.assessment.verdict !== "PASS") {
+        failedScenarioIds.push(scenario.scenarioId);
+      }
+    } catch {
+      input.stores.ledger.updateScenarioVerdict({
+        sessionId: input.session.sessionId,
+        scenarioId: scenario.scenarioId,
+        verdict: "BLOCKED",
+        nowMs: input.clock.nowMs(),
+      });
+      failedScenarioIds.push(scenario.scenarioId);
+    }
+  }
+  return { allPassed: failedScenarioIds.length === 0, failedScenarioIds };
+}
+
 export function advanceLoopBreaker(input: {
   readonly stores: BelayStores;
   readonly session: SessionRecord;
@@ -96,6 +159,7 @@ export function advanceLoopBreaker(input: {
   readonly iterError: string | null;
   readonly hash: HashPort;
   readonly clock: ClockPort;
+  readonly minBlockingSeverity?: MinBlockingSeverity;
 }): { readonly breaker: CircuitBreakerState; readonly progressDigest: string } {
   const { stores, session, hash, clock } = input;
   const updated = stores.ledger.listScenarios(session.sessionId);
@@ -103,7 +167,7 @@ export function advanceLoopBreaker(input: {
   const openBlockingKeys = [
     ...stores.review
       .listFindings({ sessionId: session.sessionId })
-      .filter((f) => isBlockingFinding(f, "P1"))
+      .filter((f) => isBlockingFinding(f, input.minBlockingSeverity ?? "P1"))
       .map((f) => `finding:${f.findingKey}`),
     ...stores.ledger
       .listDebts({
@@ -217,6 +281,7 @@ export async function commitAndVerifyWorktree(input: {
     ...(wtFp.headSha !== null ? { expectedHeadSha: wtFp.headSha } : {}),
     actualHeadSha: wtFp.headSha,
     antiGoodhart,
+    minBlockingSeverity: config.minBlockingSeverity,
     reviewFindings: stores.review.listFindings({ sessionId: session.sessionId }),
     debts: stores.ledger.listDebts({
       repoPath: session.repoPath,
@@ -306,12 +371,44 @@ export async function commitAndVerifyWorktree(input: {
       });
       return { acceptVerdict, merged: false, error: formatLoopError(err) };
     }
+    const mergedFp = await host.captureFingerprint({ repoPath: session.repoPath });
+    const mergedTreeContentDigest = hashCanonicalJson(
+      extractCanonicalTreeAnchor(mergedFp),
+    ).toLowerCase();
+    const ancestor =
+      mergedFp.headSha !== null
+        ? await runGit({
+            cwd: session.repoPath,
+            subcommand: "merge-base",
+            args: ["--is-ancestor", commitSha, mergedFp.headSha],
+            allowNonZeroExit: true,
+          })
+        : null;
+    if (
+      mergedTreeContentDigest !== acceptRes.treeContentDigest.toLowerCase() ||
+      ancestor === null ||
+      ancestor.exitCode !== 0
+    ) {
+      stores.ledger.updateScenarioVerdict({
+        sessionId: session.sessionId,
+        scenarioId: scenario.scenarioId,
+        verdict: "BLOCKED",
+        nowMs: clock.nowMs(),
+      });
+      return {
+        acceptVerdict,
+        merged: false,
+        error:
+          "POST_MERGE_TREE_MISMATCH: merged target tree does not match verified acceptance receipt",
+      };
+    }
     stores.ledger.recordReceiptAndVerdict({
       sessionId: session.sessionId,
       scenarioId: scenario.scenarioId,
       receiptDigest: acceptRes.receiptDigest,
       receipt: acceptRes.receipt,
       verdict: "PASS",
+      treeContentDigest: acceptRes.treeContentDigest,
       nowMs: clock.nowMs(),
     });
     return { acceptVerdict, merged: true, error: null };

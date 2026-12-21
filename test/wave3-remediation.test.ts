@@ -30,7 +30,11 @@ import {
   resolveTemplateArgv,
   spawnDetachedTemplateProcess,
 } from "../src/adapters/local/subprocess-verifier.ts";
-import { createBelayStores, createWorkspaceService } from "../src/core/index.ts";
+import {
+  createBelayStores,
+  createSessionService,
+  createWorkspaceService,
+} from "../src/core/index.ts";
 import { captureProcessStartTime } from "../src/host/gates/detached-job-store.ts";
 import {
   computeProgressDigest,
@@ -629,6 +633,7 @@ writeFileSync(path.join(process.argv[2], "app.txt"), "merged-fix\\n");
           protectedBranches: ["main", "master"],
           protectedGlobs: [".belay/**"],
           maxDeferredDebtPerBranch: 3,
+          minBlockingSeverity: "P1",
           gates: { fast: [] },
         },
         session,
@@ -944,6 +949,112 @@ setTimeout(() => process.exit(0), 1800);
         /SESSION_LEASE_LOST/,
       );
       assert.equal(readFileSync(path.join(repo, "app.txt"), "utf8").trim(), "initial");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(scriptsDir, { recursive: true, force: true });
+    }
+  });
+  it("revalidates earlier PASS scenarios on final merged tree before ALL_SCENARIOS_PASSED and finish(completed)", async () => {
+    const repo = makeTempDir("belay-e1a-multi-");
+    const scriptsDir = makeTempDir("belay-e1a-multi-s-");
+    const workerScript = path.join(scriptsDir, "worker.mjs");
+    try {
+      writeFileSync(
+        workerScript,
+        `import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const wt = process.argv[2];
+const file = path.join(wt, "app.txt");
+let content = "";
+try { content = readFileSync(file, "utf8"); } catch {}
+if (!content.includes("fix1")) writeFileSync(file, "fix1\\n");
+else writeFileSync(file, "fix1\\nfix2\\n");
+`,
+      );
+      const producerFor = (needle: string): string[] => [
+        process.execPath,
+        "-e",
+        `const fs=require("fs");const ok=fs.readFileSync("app.txt","utf8").includes(${JSON.stringify(needle)});console.log(JSON.stringify({controlPassed:ok,checks:{ok}}));`,
+      ];
+      const config = {
+        producers: {
+          p1: { command: producerFor("fix1") },
+          p2: { command: producerFor("fix2") },
+        },
+        verifierTemplates: {
+          fix_worker: {
+            argv: [process.execPath, workerScript, "{{sandboxPath}}"],
+            timeoutSec: 20,
+          },
+        },
+      };
+      initGitRepo(repo, config);
+      assert.equal(runNodeSync(CLI_BIN, ["init", "--repo", repo]).status, 0);
+      for (const [id, producer] of [
+        ["s1", "p1"],
+        ["s2", "p2"],
+      ] as const) {
+        assert.equal(
+          runNodeSync(CLI_BIN, [
+            "scenario",
+            "add",
+            "--repo",
+            repo,
+            "--id",
+            id,
+            "--title",
+            id,
+            "--producer",
+            producer,
+            "--checks",
+            "ok",
+          ]).status,
+          0,
+        );
+      }
+
+      const res = await runBelayLoop({
+        repoPath: repo,
+        workerTemplate: "fix_worker",
+        maxIterations: 6,
+      });
+      assert.equal(res.status, "ALL_SCENARIOS_PASSED");
+      assert.equal(res.iterationsRun, 2);
+
+      const dbPath = path.join(repo, ".git", "belay", "belay.db");
+      const opened = openLocalSqlite(dbPath);
+      try {
+        const stores = createBelayStores(opened.db);
+        stores.init();
+        const session = stores.ledger.getLatestSession(realpathSync(repo));
+        assert.ok(session);
+        const finalHead = runGitSync(repo, ["rev-parse", "HEAD"]);
+        for (const id of ["s1", "s2"]) {
+          const scenario = stores.ledger.getScenario(session.sessionId, id);
+          assert.equal(scenario?.verdict, "PASS");
+          assert.ok(scenario?.lastReceiptDigest);
+        }
+        const s1 = stores.ledger.getScenario(session.sessionId, "s1");
+        const s1Receipt =
+          s1?.lastReceiptDigest !== null && s1?.lastReceiptDigest !== undefined
+            ? stores.ledger.getReceiptByDigest(s1.lastReceiptDigest)
+            : null;
+        assert.equal(s1Receipt?.candidateSha, finalHead);
+        const host = createLocalHostPort({ hostDataDir: path.dirname(dbPath) });
+        const sessions = createSessionService({
+          stores,
+          hostRouter: createLocalHostRouter(host),
+          clock: createLocalClock(),
+          hash: createLocalHash(),
+        });
+        const finished = await sessions.finish({
+          sessionId: session.sessionId,
+          status: "completed",
+        });
+        assert.equal(finished.session.status, "completed");
+      } finally {
+        opened.close();
+      }
     } finally {
       rmSync(repo, { recursive: true, force: true });
       rmSync(scriptsDir, { recursive: true, force: true });

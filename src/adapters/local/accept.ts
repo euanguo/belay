@@ -6,6 +6,7 @@ import {
   type AcceptanceVerdict,
   type ExternalEvidenceReceipt,
   ExternalEvidenceReceiptSchema,
+  extractCanonicalTreeAnchor,
 } from "../../domain/index.ts";
 import {
   captureArtifactFingerprint,
@@ -28,7 +29,7 @@ import {
 } from "./accept-helpers.ts";
 import { isBelayConfigDirty, loadBelayConfig } from "./host.ts";
 import { loadTrustedKeys } from "./keys.ts";
-import { createLocalClock } from "./runtime.ts";
+import { createLocalClock, createLocalHash } from "./runtime.ts";
 
 export interface RunRegisteredProducerAcceptInput {
   readonly ledger: BelayLedger;
@@ -55,6 +56,7 @@ export interface RunRegisteredProducerAcceptResult {
   };
   readonly exitCode: number;
   readonly malformedOutput: boolean;
+  readonly treeContentDigest: string;
 }
 
 export interface VerifySignedReceiptAcceptInput {
@@ -120,6 +122,22 @@ export async function runRegisteredProducerAccept(
       input.isGitRepo &&
       (await isBelayConfigDirty(input.repoPath, input.sessionBaseSha ?? headSha))
     ) {
+      const fp = await captureArtifactFingerprint(input.repoPath);
+      const now = createLocalClock().nowMs();
+      input.ledger.appendEvent({
+        eventId: createLocalHash().randomId("evt"),
+        sessionId: input.sessionId,
+        eventType: "protected_violation",
+        payload: {
+          repoPath: input.repoPath,
+          headSha: fp.headSha,
+          treeContentDigest: hashCanonicalJson(extractCanonicalTreeAnchor(fp)),
+          paths: [".belay/config.json"],
+          source: "accept",
+          blockedAt: now,
+        },
+        nowMs: now,
+      });
       markVerdict("BLOCKED");
       throw new AcceptError(
         "PROTECTED_CONFIG_DIRTY",
@@ -175,6 +193,7 @@ export async function runRegisteredProducerAccept(
     }
 
     const preFp = await captureArtifactFingerprint(input.repoPath, { excludeIgnoredPaths });
+    const treeContentDigest = hashCanonicalJson(extractCanonicalTreeAnchor(preFp));
     if (preFp.headSha === null) {
       throw new AcceptError(
         "UNBORN_HEAD",
@@ -234,6 +253,7 @@ export async function runRegisteredProducerAccept(
           },
           exitCode,
           malformedOutput: true,
+          treeContentDigest,
         };
       }
       markVerdict("BLOCKED");
@@ -292,6 +312,7 @@ export async function runRegisteredProducerAccept(
         receiptDigest,
         receipt,
         verdict: finalVerdict,
+        treeContentDigest,
         nowMs: createLocalClock().nowMs(),
       });
     }
@@ -302,6 +323,7 @@ export async function runRegisteredProducerAccept(
       assessment: finalAssessment,
       exitCode,
       malformedOutput: false,
+      treeContentDigest,
     };
   };
 
@@ -395,6 +417,7 @@ export async function verifySignedReceiptAccept(
       receiptDigest,
       receipt,
       verdict: assessment.verdict,
+      treeContentDigest: hashCanonicalJson(extractCanonicalTreeAnchor(fp)),
       nowMs: createLocalClock().nowMs(),
     });
   }

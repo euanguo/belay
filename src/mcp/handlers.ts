@@ -2,6 +2,7 @@ import {
   BelayServiceError,
   DEFAULT_RUBRIC_VERSION,
   formatKv,
+  formatSessionStatus,
   formatToonTable,
 } from "../core/index.ts";
 import { emitAci, getAction, type HandlerContext, resolveSession } from "./handler-ctx.ts";
@@ -48,30 +49,11 @@ export async function handleSessionTool(ctx: HandlerContext, rawArgs: unknown): 
   }
   if (action === "status") {
     const args = SessionStatusSchema.parse(rawArgs);
-    const s = rt.services.session.status({
+    const s = await rt.services.session.inspectLiveStatus({
       repoPath: ctx.repoCtx.canonicalRepoRoot,
       ...(args.sessionId !== undefined ? { sessionId: args.sessionId } : {}),
     });
-    return emitAci(
-      rt,
-      "session-status",
-      formatKv([
-        ["session", s.session.sessionId],
-        ["status", s.session.status],
-        ["audit", s.auditStatus],
-        ["branch", s.session.targetBranch],
-        ["base_sha", s.session.baseSha ?? "unborn"],
-        [
-          "scenarios",
-          `PASS=${s.scenarioCounts.pass} FAIL=${s.scenarioCounts.fail} BLOCKED=${s.scenarioCounts.blocked} (total=${s.scenarioCounts.total})`,
-        ],
-        ["blocking_findings", s.openBlockingFindings],
-        ["open_debts", s.openDebts.length],
-        ["active_rounds", s.activeRounds.length],
-        ["active_worktrees", s.activeWorktrees.length],
-      ]),
-      args.format,
-    );
+    return emitAci(rt, "session-status", formatSessionStatus(s), args.format);
   }
   if (action === "list") {
     const args = SessionListSchema.parse(rawArgs);

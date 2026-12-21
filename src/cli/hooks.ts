@@ -13,6 +13,8 @@ import { evaluateAntiGoodhart, isInsideRoot, readHeadSha, runGit } from "../host
 import { resolveNativeRealPath } from "../host/support/fs-safe.ts";
 import { isProtectedPath, matchesAnyGlob, normalizeRepoRelPath } from "../host/support/scope.ts";
 import { evaluateBranchPromotion } from "../kernel/index.ts";
+import { clearHookProtectedViolation, recordHookProtectedViolation } from "./hook-protected.ts";
+import { runHookStop } from "./hook-stop.ts";
 import { openLedgerLazy, resolveRepoContext } from "./shared.ts";
 
 const MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024;
@@ -131,6 +133,7 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
     const headSha = await readHeadSha(realRepo);
     const dirty = await isBelayConfigDirty(realRepo, headSha);
     if (dirty) {
+      await recordHookProtectedViolation(ctx, realRepo, [".belay/config.json"], "pre_edit");
       denyPreEdit("PROTECTED_CONFIG_DIRTY: .belay/config.json is dirty, untracked, or symlinked");
       return;
     }
@@ -145,6 +148,7 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
     try {
       const dirStat = lstatSync(belayDirPath);
       if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        await recordHookProtectedViolation(ctx, realRepo, [".belay"], "pre_edit");
         denyPreEdit("PROTECTED_CONFIG_DIRTY: .belay must be a real directory");
         return;
       }
@@ -158,6 +162,7 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
     try {
       const stat = lstatSync(configPath);
       if (stat.isSymbolicLink() || !stat.isFile()) {
+        await recordHookProtectedViolation(ctx, realRepo, [".belay/config.json"], "pre_edit");
         denyPreEdit("PROTECTED_CONFIG_DIRTY: .belay/config.json must be a regular file");
         return;
       }
@@ -199,11 +204,16 @@ async function runPreEditHook(repoArg?: string): Promise<void> {
 
   const protectedGlobs = resolveEffectiveProtectedGlobs(config);
   const candidateRels = [...new Set([lexRel, realRel].filter((rel) => rel.length > 0))];
+  const matchedProtected: string[] = [];
   for (const rel of candidateRels) {
     if (isProtectedPath(rel, protectedGlobs, { nocase: ignoreCase })) {
-      denyPreEdit(`PROTECTED_PATH: '${rel}' matches protectedGlobs`);
-      return;
+      matchedProtected.push(rel);
     }
+  }
+  if (matchedProtected.length > 0) {
+    await recordHookProtectedViolation(ctx, realRepo, matchedProtected, "pre_edit");
+    denyPreEdit(`PROTECTED_PATH: '${matchedProtected[0] ?? ""}' matches protectedGlobs`);
+    return;
   }
 
   const scopeGlobs = (parsed.data.scopeGlobs ?? []).map((g) => g.trim()).filter(Boolean);
@@ -349,6 +359,7 @@ async function runPreCommitHook(repoArg?: string): Promise<void> {
   const headSha = ctx.isGitRepo ? await readHeadSha(ctx.repoPath) : null;
   const trustedBaseRef = sessionBaseSha ?? headSha;
   if (ctx.isGitRepo && (await isBelayConfigDirty(ctx.repoPath, trustedBaseRef))) {
+    await recordHookProtectedViolation(ctx, ctx.repoPath, [".belay/config.json"], "pre_commit");
     process.stdout.write(
       "pre-commit: deny (PROTECTED_CONFIG_DIRTY: .belay/config.json is modified or untracked)\n",
     );
@@ -364,6 +375,13 @@ async function runPreCommitHook(repoArg?: string): Promise<void> {
         config,
       })
     : { baseRef: null, findings: [], hasBlocking: false, degradedLanguages: [] };
+
+  const protectedPathFindings = report.findings
+    .filter((finding) => finding.ruleId === "protected_path")
+    .map((finding) => finding.path);
+  if (protectedPathFindings.length > 0) {
+    await recordHookProtectedViolation(ctx, ctx.repoPath, protectedPathFindings, "pre_commit");
+  }
 
   const lines: string[] = [];
   if (report.hasBlocking) {
@@ -384,13 +402,20 @@ async function runPreCommitHook(repoArg?: string): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  if (
+    protectedPathFindings.length === 0 &&
+    ctx.isGitRepo &&
+    ctx.repoPath === ctx.canonicalRepoRoot
+  ) {
+    await clearHookProtectedViolation(ctx, ctx.repoPath, "pre_commit");
+  }
   process.stdout.write("pre-commit: allow\n");
 }
 
 export function registerHookCommands(program: Command): void {
   const hook = program
     .command("hook")
-    .description("Agent hook entrypoints (pre-edit, post-edit, pre-commit)");
+    .description("Agent hook entrypoints (pre-edit, post-edit, pre-commit, stop)");
 
   hook
     .command("pre-edit")
@@ -414,5 +439,14 @@ export function registerHookCommands(program: Command): void {
     .option("--repo <path>", "Repository path")
     .action(async (opts: { repo?: string }) => {
       await runPreCommitHook(opts.repo);
+    });
+
+  hook
+    .command("stop")
+    .description("Check all active sessions for unresolved verification blockers")
+    .option("--repo <path>", "Repository path")
+    .option("--session <id>", "Target session ID")
+    .action(async (opts: { repo?: string; session?: string }) => {
+      await runHookStop(opts);
     });
 }

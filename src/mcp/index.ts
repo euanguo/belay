@@ -111,7 +111,7 @@ async function main(): Promise<void> {
       const hostRouter = createLocalHostRouter(host);
       const clock = createLocalClock();
       const hash = createLocalHash();
-      const serviceCtx = { stores, hostRouter, clock, hash };
+      const serviceCtx = { stores, hostRouter, clock, hash, spillPort };
       return {
         stores,
         host,

@@ -32,6 +32,7 @@ import {
   findNextUnmergedScenario,
   isLeaseHeartbeatLost,
   resolveLoopWorkerTemplate,
+  revalidateScenariosOnFinalTree,
   runLoopCleanup,
 } from "./iteration.ts";
 
@@ -216,6 +217,26 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
       stores.loop.getLoopState(session.sessionId)?.stateJson ?? null,
       clock.nowMs(),
     );
+    const verifyFinalTree = async (total: number): Promise<RunBelayLoopResult | null> => {
+      const reval = await revalidateScenariosOnFinalTree({
+        stores,
+        host,
+        clock,
+        repoPath: ctx.repoPath,
+        session,
+        canonicalRepoRoot: ctx.canonicalRepoRoot,
+        dbPath: ctx.dbPath,
+      });
+      if (!reval.allPassed) return null;
+      return makeLoopResult(
+        "ALL_SCENARIOS_PASSED",
+        session.sessionId,
+        iterations,
+        breaker,
+        null,
+        `All ${total} scenario(s) passed.`,
+      );
+    };
 
     for (let iter = 1; iter <= maxIterations; iter += 1) {
       if (shuttingDown) break;
@@ -263,14 +284,9 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
       }
       const nextScenario = pick.next;
       if (nextScenario === null) {
-        return makeLoopResult(
-          "ALL_SCENARIOS_PASSED",
-          session.sessionId,
-          iterations,
-          breaker,
-          null,
-          `All ${pick.total} scenario(s) passed.`,
-        );
+        const finalized = await verifyFinalTree(pick.total);
+        if (finalized !== null) return finalized;
+        continue;
       }
       const wtLabel = `loop-${nextScenario.scenarioId.replace(/[^a-zA-Z0-9_-]/gu, "-")}-${iter}-${hash.randomId("w").slice(-6)}`;
       const wt = await workspace.worktreeCreate({
@@ -381,6 +397,7 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
         iterError,
         hash,
         clock,
+        minBlockingSeverity: config.minBlockingSeverity,
       });
       breaker = adv.breaker;
       const { progressDigest } = adv;
@@ -425,14 +442,8 @@ export async function runBelayLoop(options: RunBelayLoopOptions): Promise<RunBel
       clock.nowMs(),
     );
     if (finalPick.total > 0 && finalPick.next === null) {
-      return makeLoopResult(
-        "ALL_SCENARIOS_PASSED",
-        session.sessionId,
-        iterations,
-        breaker,
-        null,
-        `All ${finalPick.total} scenario(s) passed.`,
-      );
+      const finalized = await verifyFinalTree(finalPick.total);
+      if (finalized !== null) return finalized;
     }
     return makeLoopResult(
       "MAX_ITERATIONS_REACHED",

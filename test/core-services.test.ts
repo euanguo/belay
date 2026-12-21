@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
+import { createLocalClock, createLocalHash } from "../src/adapters/local/runtime.ts";
 import { openLocalSqlite } from "../src/adapters/local/sqlite.ts";
 import {
   BelayServiceError,
@@ -9,6 +10,7 @@ import {
   createReviewService,
   createSessionService,
   createWorkspaceService,
+  getActiveProtectedViolations,
 } from "../src/core/index.ts";
 import {
   type AntiGoodhartReport,
@@ -16,7 +18,10 @@ import {
   type BelayConfig,
   canonicalJson,
   DEFAULT_BELAY_CONFIG,
+  extractCanonicalTreeAnchor,
 } from "../src/domain/index.ts";
+import { createInitialCircuitBreakerState } from "../src/kernel/index.ts";
+import { advanceLoopBreaker } from "../src/loop/iteration.ts";
 import type {
   AuthorityPort,
   ClockPort,
@@ -42,6 +47,71 @@ function makeFp(headSha: string | null, tag = "clean"): ArtifactFingerprint {
     gitMetaDigest: sha256(`meta:${tag}`),
     dirty: tag !== "clean",
   };
+}
+
+function makeFreshPassReceipt(
+  fp: ArtifactFingerprint,
+  scenarioId: string,
+  producer = "e2e",
+): {
+  readonly receipt: {
+    readonly scenarioId: string;
+    readonly producer: string;
+    readonly candidateSha: string;
+    readonly treeFingerprintDigest: string;
+    readonly artifactDigest: string;
+    readonly controlPassed: boolean;
+    readonly checks: Record<string, boolean>;
+    readonly durationMs: number;
+  };
+  readonly receiptDigest: string;
+  readonly treeContentDigest: string;
+} {
+  const receipt = {
+    scenarioId,
+    producer,
+    candidateSha: fp.headSha ?? "a".repeat(40),
+    treeFingerprintDigest: sha256(canonicalJson(fp)),
+    artifactDigest: sha256(`artifact:${scenarioId}`),
+    controlPassed: true,
+    checks: { ok: true },
+    durationMs: 1,
+  };
+  return {
+    receipt,
+    receiptDigest: sha256(canonicalJson(receipt)),
+    treeContentDigest: sha256(canonicalJson(extractCanonicalTreeAnchor(fp))),
+  };
+}
+
+function seedPassScenario(
+  stores: ReturnType<typeof createBelayStores>,
+  sessionId: string,
+  scenarioId: string,
+  fp: ArtifactFingerprint,
+  nowMs: number,
+): void {
+  stores.ledger.putScenario({
+    scenarioId,
+    sessionId,
+    repoPath: "/repo",
+    title: `Scenario ${scenarioId}`,
+    expectedProducer: "e2e",
+    requiredChecks: ["ok"],
+    verdict: "BLOCKED",
+    lastReceiptDigest: null,
+    updatedAt: nowMs,
+  });
+  const fresh = makeFreshPassReceipt(fp, scenarioId);
+  stores.ledger.recordReceiptAndVerdict({
+    sessionId,
+    scenarioId,
+    receiptDigest: fresh.receiptDigest,
+    receipt: fresh.receipt,
+    verdict: "PASS",
+    treeContentDigest: fresh.treeContentDigest,
+    nowMs,
+  });
 }
 
 function createHarness(options?: {
@@ -80,6 +150,8 @@ function createHarness(options?: {
     },
   };
   let configDirty = false;
+  let configError: Error | null = null;
+  const auditByRepo = new Map<string, AntiGoodhartReport>();
   let auditReport: AntiGoodhartReport = {
     baseRef: currentFp.headSha,
     findings: [],
@@ -100,8 +172,11 @@ function createHarness(options?: {
   const host: HostPort = {
     captureFingerprint: async () => currentFp,
     readCurrentBranch: async () => currentBranch,
-    loadTrustedConfig: async () => ({ config: trustedConfig, dirty: configDirty }),
-    evaluateAntiGoodhart: async () => auditReport,
+    loadTrustedConfig: async () => {
+      if (configError !== null) throw configError;
+      return { config: trustedConfig, dirty: configDirty };
+    },
+    evaluateAntiGoodhart: async (input) => auditByRepo.get(input.repoPath) ?? auditReport,
     listSkills: async () => [],
     resolveSkillBundles: async () => [],
     auditSkillDirectory: async () => [],
@@ -274,6 +349,12 @@ function createHarness(options?: {
       },
       setAudit: (report: AntiGoodhartReport) => {
         auditReport = report;
+      },
+      setAuditForRepo: (repoPath: string, report: AntiGoodhartReport) => {
+        auditByRepo.set(repoPath, report);
+      },
+      setConfigError: (error: Error | null) => {
+        configError = error;
       },
       setNextJobStatus: (status: HostJobSnapshot["status"]) => {
         nextJobStatus = status;
@@ -650,11 +731,25 @@ describe("Core services", () => {
       );
       assert.equal(h.stores.review.listRounds(session.sessionId, "running").length, 1);
 
-      // Mark scenario PASS; running review round still blocks completion (never silently cancelled).
-      h.stores.ledger.updateScenarioVerdict({
+      // Mark scenario PASS with a fresh tree-content receipt; running review round still blocks completion.
+      const fpForFinish = h.state.getFp();
+      const receiptForFinish = {
+        scenarioId: "SCN-1",
+        producer: "e2e",
+        candidateSha: fpForFinish.headSha ?? "a".repeat(40),
+        treeFingerprintDigest: sha256(canonicalJson(fpForFinish)),
+        artifactDigest: sha256("artifact:SCN-1"),
+        controlPassed: true,
+        checks: { ok: true },
+        durationMs: 1,
+      };
+      h.stores.ledger.recordReceiptAndVerdict({
         sessionId: session.sessionId,
         scenarioId: "SCN-1",
+        receiptDigest: sha256(canonicalJson(receiptForFinish)),
+        receipt: receiptForFinish,
         verdict: "PASS",
+        treeContentDigest: sha256(canonicalJson(extractCanonicalTreeAnchor(fpForFinish))),
         nowMs: 1001,
       });
       await expectServiceError(
@@ -1190,6 +1285,969 @@ describe("Core services", () => {
       });
       assert.match(resolved.resolvedBy, /^authority:signed_artifact:/u);
       assert.ok(resolved.debt.resolvedAt !== null);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("persists strictest minBlockingSeverity, vendorFamily, and settles P2 findings", async () => {
+    const h = createHarness();
+    try {
+      h.state.setTrustedConfig({ ...DEFAULT_BELAY_CONFIG, minBlockingSeverity: "P2" }, false);
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "P2 settlement",
+      });
+      const started = await h.reviews.start({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        isolationMode: "snapshot",
+        minBlockingSeverity: "P2",
+        seats: [{ seatKey: "s1", providerId: "pi", model: "m1", vendorFamily: "codex" }],
+      });
+      assert.equal(started.round.minBlockingSeverity, "P2");
+      assert.equal(started.seats[0]?.vendorFamily, "codex");
+      const storedRound = h.stores.review.getRound(started.round.roundId);
+      assert.equal(storedRound?.minBlockingSeverity, "P2");
+      assert.equal(storedRound?.treeContentDigest?.length, 64);
+      assert.equal(h.stores.review.listSeats(started.round.roundId)[0]?.vendorFamily, "codex");
+      const settled = await h.reviews.submitSeat({
+        token: h.state.spawnedRequests[0]?.nonce ?? "",
+        submission: {
+          roundId: started.round.roundId,
+          seatKey: "s1",
+          verdict: "fail",
+          summary: "P2 issue remains",
+          findings: [
+            {
+              defectClass: "auth_scope_escalation",
+              severity: "P2",
+              title: "P2 issue",
+              detail: "Still open under P2 policy",
+              file: "src/a.ts",
+              line: 5,
+            },
+          ],
+          closures: [],
+        },
+      });
+      assert.equal(settled.round.status, "failed");
+      assert.equal(settled.reduced.openBlocking, 1);
+      assert.equal(settled.reduced.openP2, 1);
+
+      h.state.setTrustedConfig({ ...DEFAULT_BELAY_CONFIG, minBlockingSeverity: "P2" }, false);
+      const stricter = await h.reviews.start({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        isolationMode: "snapshot",
+        minBlockingSeverity: "P0",
+        seats: [{ seatKey: "s2", providerId: "pi", model: "m1" }],
+      });
+      assert.equal(stricter.round.minBlockingSeverity, "P2");
+      assert.equal(stricter.seats[0]?.vendorFamily, null);
+      await h.reviews.cancel({
+        sessionId: session.sessionId,
+        roundId: stricter.round.roundId,
+      });
+
+      // Config P1 + requested P2 tightens to P2 (higher rank = wider blocking range).
+      h.state.setTrustedConfig({ ...DEFAULT_BELAY_CONFIG, minBlockingSeverity: "P1" }, false);
+      const tightened = await h.reviews.start({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        isolationMode: "snapshot",
+        minBlockingSeverity: "P2",
+        seats: [{ seatKey: "s3", providerId: "pi", model: "m1" }],
+      });
+      assert.equal(tightened.round.minBlockingSeverity, "P2");
+      await h.reviews.cancel({
+        sessionId: session.sessionId,
+        roundId: tightened.round.roundId,
+      });
+
+      // Config P2 + requested P1 stays P2 (never loosens).
+      h.state.setTrustedConfig({ ...DEFAULT_BELAY_CONFIG, minBlockingSeverity: "P2" }, false);
+      const kept = await h.reviews.start({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        isolationMode: "snapshot",
+        minBlockingSeverity: "P1",
+        seats: [{ seatKey: "s4", providerId: "pi", model: "m1" }],
+      });
+      assert.equal(kept.round.minBlockingSeverity, "P2");
+      await h.reviews.cancel({
+        sessionId: session.sessionId,
+        roundId: kept.round.roundId,
+      });
+    } finally {
+      h.close();
+    }
+  });
+
+  it("reuses fresh gate when only ignored artifacts or git metadata change", async () => {
+    const h = createHarness();
+    try {
+      h.state.setTrustedConfig({ ...DEFAULT_BELAY_CONFIG, gates: { fast: ["npm test"] } }, false);
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Gate anchor",
+      });
+      const baseFp = makeFp("a".repeat(40), "clean");
+      h.state.setFp(baseFp);
+      const g1 = await h.gates.run({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 2,
+      });
+      assert.equal(g1.reused, false);
+      assert.equal(g1.ledger.treeContentDigest?.length, 64);
+      assert.equal(h.state.getJobCalls(), 1);
+
+      h.state.setFp({
+        ...baseFp,
+        ignoredDigest: sha256("ignored-after-gate"),
+        gitMetaDigest: sha256("branch-changed"),
+      });
+      const g2 = await h.gates.run({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+      });
+      assert.equal(g2.reused, true);
+      assert.equal(g2.ledger.ledgerId, g1.ledger.ledgerId);
+      assert.equal(h.state.getJobCalls(), 1);
+
+      h.state.setFp({ ...baseFp, statusDigest: sha256("tracked-modified") });
+      const g3 = await h.gates.run({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 2,
+      });
+      assert.equal(g3.reused, false);
+      assert.equal(h.state.getJobCalls(), 2);
+    } finally {
+      h.close();
+    }
+  });
+  it("inspectLiveStatus reports stale gates/scenarios and finish rejects STALE_GATE / STALE_SCENARIO_RECEIPT", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        gates: { fast: ["npm test"] },
+      };
+      h.state.setTrustedConfig(config, false);
+      const s1 = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Stale gate",
+      });
+      seedPassScenario(h.stores, s1.sessionId, "SCN-1", h.state.getFp(), 1001);
+      const gate = await h.gates.run({
+        sessionId: s1.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 2,
+      });
+      assert.equal(gate.ledger.status, "passed");
+      const liveOk = await h.sessions.inspectLiveStatus({ sessionId: s1.sessionId });
+      assert.equal(liveOk.auditStatus, "verified");
+      assert.equal(liveOk.scenarioCounts.pass, 1);
+      assert.equal(liveOk.scenarioCounts.stale, 0);
+      assert.deepEqual(liveOk.staleGateTiers, []);
+
+      h.state.setFp(makeFp("a".repeat(40), "mutated"));
+      const liveStale = await h.sessions.inspectLiveStatus({ sessionId: s1.sessionId });
+      assert.equal(liveStale.auditStatus, "stale_gate");
+      assert.deepEqual(liveStale.staleGateTiers, ["fast"]);
+      assert.deepEqual(liveStale.staleScenarioIds, ["SCN-1"]);
+      assert.equal(liveStale.scenarioCounts.pass, 0);
+      assert.equal(liveStale.scenarioCounts.stale, 1);
+      assert.equal(
+        liveStale.scenarioCounts.pass +
+          liveStale.scenarioCounts.stale +
+          liveStale.scenarioCounts.fail +
+          liveStale.scenarioCounts.blocked,
+        liveStale.scenarioCounts.total,
+      );
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: s1.sessionId, status: "completed" }),
+        "STALE_GATE",
+      );
+
+      h.state.setFp(makeFp("a".repeat(40), "base2"));
+      const s2 = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Stale scenario",
+      });
+      seedPassScenario(h.stores, s2.sessionId, "SCN-2", h.state.getFp(), 1002);
+      h.state.setFp(makeFp("a".repeat(40), "mutated2"));
+      const liveStaleScenario = await h.sessions.inspectLiveStatus({
+        sessionId: s2.sessionId,
+      });
+      assert.equal(liveStaleScenario.auditStatus, "stale_scenario");
+      assert.deepEqual(liveStaleScenario.staleScenarioIds, ["SCN-2"]);
+      assert.equal(liveStaleScenario.scenarioCounts.stale, 1);
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: s2.sessionId, status: "completed" }),
+        "STALE_SCENARIO_RECEIPT",
+      );
+    } finally {
+      h.close();
+    }
+  });
+
+  it("persists protected_violation events, blocks finish, and clears after clean audit", async () => {
+    const h = createHarness();
+    try {
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Protected lifecycle",
+      });
+      const fp = h.state.getFp();
+      seedPassScenario(h.stores, session.sessionId, "SCN-1", fp, 1001);
+      h.state.setAudit({
+        baseRef: fp.headSha,
+        findings: [
+          {
+            ruleId: "protected_path",
+            severity: "P0",
+            path: ".belay/config.json",
+            evidence: "protected path modified",
+            suggestion: "restore committed config",
+          },
+        ],
+        hasBlocking: true,
+        degradedLanguages: [],
+      });
+      await expectServiceError(
+        () =>
+          h.workspace.commit({
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            message: "bad commit",
+          }),
+        "PROTECTED_VIOLATION",
+      );
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+      const live = await h.sessions.inspectLiveStatus({ sessionId: session.sessionId });
+      assert.equal(live.auditStatus, "protected_violation");
+      assert.deepEqual(live.protectedViolations, [".belay/config.json"]);
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: session.sessionId, status: "completed" }),
+        "PROTECTED_VIOLATION",
+      );
+
+      h.state.setAudit({
+        baseRef: fp.headSha,
+        findings: [],
+        hasBlocking: false,
+        degradedLanguages: [],
+      });
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        message: "clean commit",
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), []);
+      const liveClean = await h.sessions.inspectLiveStatus({ sessionId: session.sessionId });
+      assert.equal(liveClean.auditStatus, "verified");
+      const finished = await h.sessions.finish({
+        sessionId: session.sessionId,
+        status: "completed",
+      });
+      assert.equal(finished.session.status, "completed");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("propagates minBlockingSeverity P2 across commit, worktree merge, and debt resolve", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        minBlockingSeverity: "P2",
+      };
+      h.state.setTrustedConfig(config, false);
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "P2 policy",
+      });
+      h.stores.review.upsertFindings(
+        [
+          {
+            findingKey: "p2-open",
+            sessionId: session.sessionId,
+            roundId: "rvr_00000001",
+            defectClass: "auth_scope_escalation",
+            severity: "P2",
+            status: "open",
+            title: "Open P2",
+            detail: "P2 blocks under strict policy",
+            file: "src/a.ts",
+            line: 1,
+            symbol: null,
+            evidence: [],
+            raisedBy: ["s1"],
+            disputeCount: 0,
+            disputeReason: null,
+            closureProof: null,
+            closedBy: null,
+            updatedAt: 1001,
+          },
+        ],
+        1001,
+      );
+      await expectServiceError(
+        () =>
+          h.workspace.commit({
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            message: "feat: blocked by P2",
+          }),
+        "OPEN_BLOCKING_FINDINGS",
+      );
+      const wt = await h.workspace.worktreeCreate({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        label: "slice",
+      });
+      await expectServiceError(
+        () =>
+          h.workspace.worktreeMerge({
+            sessionId: session.sessionId,
+            worktreeId: wt.worktreeId,
+          }),
+        "OPEN_BLOCKING_FINDINGS",
+      );
+
+      const fp = h.state.getFp();
+      h.stores.ledger.putDebt({
+        debtId: "dbt_p2test",
+        repoPath: "/repo",
+        targetBranch: "main",
+        originSessionId: session.sessionId,
+        kind: "deferred_review",
+        scopeRef: "p2-scope",
+        reason: "deferred review item",
+        createdAt: 1002,
+        resolvedBy: null,
+        resolvedAt: null,
+      });
+      h.stores.review.createRoundWithSeats(
+        {
+          roundId: "rvr_00000002",
+          sessionId: session.sessionId,
+          repoPath: "/repo",
+          status: "passed",
+          isolationMode: "snapshot",
+          snapshotPath: null,
+          snapshotTreeSha: null,
+          headSha: fp.headSha,
+          treeFingerprintDigest: sha256(canonicalJson(fp)),
+          treeContentDigest: sha256(canonicalJson(extractCanonicalTreeAnchor(fp))),
+          minBlockingSeverity: "P2",
+          requiredSeats: ["s1"],
+          rubricVersion: "v1",
+          softTimeoutMin: 10,
+          hardTimeoutMin: 30,
+          summary: "passed",
+          createdAt: 1003,
+          finishedAt: 1004,
+          updatedAt: 1004,
+        },
+        [],
+      );
+      await expectServiceError(
+        () =>
+          h.workspace.debtResolve({
+            sessionId: session.sessionId,
+            debtId: "dbt_p2test",
+            repoPath: "/repo",
+            evidenceId: "rvr_00000002",
+          }),
+        "EVIDENCE_VERIFICATION_FAILED",
+      );
+
+      h.state.setTrustedConfig({ ...config, minBlockingSeverity: "P1" }, false);
+      const resolved = await h.workspace.debtResolve({
+        sessionId: session.sessionId,
+        debtId: "dbt_p2test",
+        repoPath: "/repo",
+        evidenceId: "rvr_00000002",
+      });
+      assert.ok(resolved.debt.resolvedAt !== null);
+      await h.workspace.worktreeMerge({
+        sessionId: session.sessionId,
+        worktreeId: wt.worktreeId,
+      });
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        message: "feat: allowed under P1",
+      });
+    } finally {
+      h.close();
+    }
+  });
+  it("advanceLoopBreaker applies minBlockingSeverity P2 to open findings", () => {
+    const h = createHarness();
+    try {
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Breaker P2",
+      });
+      h.stores.review.upsertFindings(
+        [
+          {
+            findingKey: "p2-breaker",
+            sessionId: session.sessionId,
+            roundId: "rvr_00000001",
+            defectClass: "auth_scope_escalation",
+            severity: "P2",
+            status: "open",
+            title: "Open P2",
+            detail: "Blocks progress under P2",
+            file: "src/a.ts",
+            line: 1,
+            symbol: null,
+            evidence: [],
+            raisedBy: ["s1"],
+            disputeCount: 0,
+            disputeReason: null,
+            closureProof: null,
+            closedBy: null,
+            updatedAt: 1001,
+          },
+        ],
+        1001,
+      );
+      const hash = createLocalHash();
+      const clock = createLocalClock();
+      const breaker = createInitialCircuitBreakerState(1000);
+      const p1 = advanceLoopBreaker({
+        stores: h.stores,
+        session,
+        breaker,
+        diffHash: "diff-digest",
+        iterError: null,
+        hash,
+        clock,
+        minBlockingSeverity: "P1",
+      });
+      const p2 = advanceLoopBreaker({
+        stores: h.stores,
+        session,
+        breaker,
+        diffHash: "diff-digest",
+        iterError: null,
+        hash,
+        clock,
+        minBlockingSeverity: "P2",
+      });
+      assert.notEqual(p1.progressDigest, p2.progressDigest);
+    } finally {
+      h.close();
+    }
+  });
+  it("P1-1: cancelled or running latest tier ledgers never mask stale_gate or gate_failed", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        gates: { fast: ["npm test"] },
+      };
+      h.state.setTrustedConfig(config, false);
+      const s1 = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Cancel stale gate",
+      });
+      seedPassScenario(h.stores, s1.sessionId, "SCN-1", h.state.getFp(), 1001);
+      h.state.setNextJobStatus("passed");
+      const g1 = await h.gates.run({
+        sessionId: s1.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 2,
+      });
+      assert.equal(g1.ledger.status, "passed");
+      h.state.setFp(makeFp("a".repeat(40), "mutated"));
+      const staleBefore = await h.sessions.inspectLiveStatus({ sessionId: s1.sessionId });
+      assert.equal(staleBefore.auditStatus, "stale_gate");
+
+      h.state.setNextJobStatus("running");
+      const g2 = await h.gates.run({
+        sessionId: s1.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        force: true,
+      });
+      assert.equal(g2.ledger.status, "running");
+      const cancelled = await h.gates.cancel({
+        sessionId: s1.sessionId,
+        ledgerId: g2.ledger.ledgerId,
+      });
+      assert.equal(cancelled.status, "cancelled");
+      const staleAfter = await h.sessions.inspectLiveStatus({ sessionId: s1.sessionId });
+      assert.equal(staleAfter.auditStatus, "stale_gate");
+      assert.deepEqual(staleAfter.staleGateTiers, ["fast"]);
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: s1.sessionId, status: "completed" }),
+        "STALE_GATE",
+      );
+
+      h.state.setFp(makeFp("b".repeat(40), "base2"));
+      const s2 = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Cancel failed gate",
+      });
+      seedPassScenario(h.stores, s2.sessionId, "SCN-2", h.state.getFp(), 1002);
+      h.state.setNextJobStatus("failed");
+      const g3 = await h.gates.run({
+        sessionId: s2.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        waitSec: 2,
+      });
+      assert.equal(g3.ledger.status, "failed");
+      h.state.setNextJobStatus("running");
+      const g4 = await h.gates.run({
+        sessionId: s2.sessionId,
+        repoPath: "/repo",
+        tier: "fast",
+        force: true,
+      });
+      const cancelled4 = await h.gates.cancel({
+        sessionId: s2.sessionId,
+        ledgerId: g4.ledger.ledgerId,
+      });
+      assert.equal(cancelled4.status, "cancelled");
+      const failedLive = await h.sessions.inspectLiveStatus({ sessionId: s2.sessionId });
+      assert.equal(failedLive.auditStatus, "gate_failed");
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: s2.sessionId, status: "completed" }),
+        "GATE_FAILED",
+      );
+    } finally {
+      h.close();
+    }
+  });
+
+  it("P1-2: slice worktree commit and merge never clear main-repo protected_violation", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+      };
+      h.state.setTrustedConfig(config, false);
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Slice isolation",
+      });
+      const protectedReport: AntiGoodhartReport = {
+        baseRef: "a".repeat(40),
+        hasBlocking: true,
+        degradedLanguages: [],
+        findings: [
+          {
+            ruleId: "protected_path",
+            severity: "P0",
+            path: ".belay/config.json",
+            evidence: "modified protected path",
+            suggestion: "revert",
+          },
+        ],
+      };
+      h.state.setAudit(protectedReport);
+      await expectServiceError(
+        () =>
+          h.workspace.commit({
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            message: "bad main commit",
+          }),
+        "PROTECTED_VIOLATION",
+      );
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+
+      const wt = await h.workspace.worktreeCreate({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        label: "slice-1",
+      });
+      const cleanReport: AntiGoodhartReport = {
+        baseRef: wt.baseSha,
+        hasBlocking: false,
+        degradedLanguages: [],
+        findings: [],
+      };
+      h.state.setAuditForRepo(wt.worktreePath, cleanReport);
+      h.state.setAuditForRepo("/repo", protectedReport);
+
+      h.state.setBranch(wt.branch);
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: wt.worktreePath,
+        message: "clean slice commit",
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+
+      h.state.setBranch("main");
+      await h.workspace.worktreeMerge({
+        sessionId: session.sessionId,
+        worktreeId: wt.worktreeId,
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+
+      const wt2 = await h.workspace.worktreeCreate({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        label: "slice-2",
+      });
+      h.state.setAuditForRepo(wt2.worktreePath, {
+        baseRef: wt2.baseSha,
+        hasBlocking: false,
+        degradedLanguages: [],
+        findings: [],
+      });
+      h.state.setAuditForRepo("/repo", {
+        baseRef: "a".repeat(40),
+        hasBlocking: false,
+        degradedLanguages: [],
+        findings: [],
+      });
+      h.state.setMergeBehavior("stale");
+      await expectServiceError(
+        () =>
+          h.workspace.worktreeMerge({
+            sessionId: session.sessionId,
+            worktreeId: wt2.worktreeId,
+            expectedHeadSha: "a".repeat(40),
+          }),
+        "STALE_HEAD",
+      );
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("P1-3: finish re-audits main repo after clear, records dirty config, and 200+ events keep violation", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+      };
+      h.state.setTrustedConfig(config, false);
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Finish reaudit",
+      });
+      const fp = h.state.getFp();
+      seedPassScenario(h.stores, session.sessionId, "SCN-1", fp, 1001);
+      const protectedReport: AntiGoodhartReport = {
+        baseRef: fp.headSha,
+        hasBlocking: true,
+        degradedLanguages: [],
+        findings: [
+          {
+            ruleId: "protected_path",
+            severity: "P0",
+            path: ".belay/config.json",
+            evidence: "modified",
+            suggestion: "revert",
+          },
+        ],
+      };
+      const cleanReport: AntiGoodhartReport = {
+        baseRef: fp.headSha,
+        hasBlocking: false,
+        degradedLanguages: [],
+        findings: [],
+      };
+
+      h.state.setAudit(protectedReport);
+      await expectServiceError(
+        () =>
+          h.workspace.commit({
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            message: "bad commit",
+          }),
+        "PROTECTED_VIOLATION",
+      );
+      h.state.setAudit(cleanReport);
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        message: "clean commit",
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), []);
+
+      h.state.setAudit(protectedReport);
+      await expectServiceError(
+        () =>
+          h.workspace.commit({
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            message: "bad commit 2",
+          }),
+        "PROTECTED_VIOLATION",
+      );
+      for (let i = 0; i < 250; i += 1) {
+        h.stores.ledger.appendEvent({
+          eventId: `evt_noise_${String(i)}`,
+          sessionId: session.sessionId,
+          eventType: "noise",
+          payload: { i },
+          nowMs: 2000 + i,
+        });
+      }
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        ".belay/config.json",
+      ]);
+      h.state.setAudit(cleanReport);
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        message: "clean commit 2",
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), []);
+
+      h.state.setAudit({
+        baseRef: fp.headSha,
+        hasBlocking: true,
+        degradedLanguages: [],
+        findings: [
+          {
+            ruleId: "protected_path",
+            severity: "P0",
+            path: "src/protected.ts",
+            evidence: "bypass",
+            suggestion: "revert",
+          },
+        ],
+      });
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: session.sessionId, status: "completed" }),
+        "PROTECTED_VIOLATION",
+      );
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), [
+        "src/protected.ts",
+      ]);
+
+      h.state.setAudit(cleanReport);
+      await h.workspace.commit({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        message: "clean commit 3",
+      });
+      assert.deepEqual(getActiveProtectedViolations(h.stores, session.sessionId), []);
+      h.state.setTrustedConfig(config, true);
+      const liveDirty = await h.sessions.inspectLiveStatus({ sessionId: session.sessionId });
+      assert.ok(liveDirty.protectedViolations.includes(".belay/config.json"));
+      assert.equal(liveDirty.effectiveMinBlockingSeverity, "P2");
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: session.sessionId, status: "completed" }),
+        "PROTECTED_VIOLATION",
+      );
+      assert.ok(
+        getActiveProtectedViolations(h.stores, session.sessionId).includes(".belay/config.json"),
+      );
+    } finally {
+      h.close();
+    }
+  });
+
+  it("P1-5/P2-10/P2-12: dirty gate records violation, corrupt config tightens P2, and P2 blocks finish", async () => {
+    const h = createHarness();
+    try {
+      const config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        gates: { fast: ["npm test"] },
+      };
+      h.state.setTrustedConfig(config, false);
+      const gateSession = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Gate dirty event",
+      });
+      h.state.setTrustedConfig(config, true);
+      await expectServiceError(
+        () =>
+          h.gates.run({
+            sessionId: gateSession.sessionId,
+            repoPath: "/repo",
+            tier: "fast",
+          }),
+        "PROTECTED_CONFIG_DIRTY",
+      );
+      assert.deepEqual(getActiveProtectedViolations(h.stores, gateSession.sessionId), [
+        ".belay/config.json",
+      ]);
+
+      const p2Config: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        minBlockingSeverity: "P2",
+      };
+      h.state.setTrustedConfig(p2Config, false);
+      const p2Session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "P2 finish policy",
+      });
+      seedPassScenario(h.stores, p2Session.sessionId, "SCN-P2", h.state.getFp(), 1001);
+      h.stores.review.upsertFindings(
+        [
+          {
+            findingKey: "p2-finish",
+            sessionId: p2Session.sessionId,
+            roundId: "rvr_00000001",
+            defectClass: "auth_scope_escalation",
+            severity: "P2",
+            status: "open",
+            title: "Open P2",
+            detail: "P2 blocks finish under strict policy",
+            file: "src/a.ts",
+            line: 1,
+            symbol: null,
+            evidence: [],
+            raisedBy: ["s1"],
+            disputeCount: 0,
+            disputeReason: null,
+            closureProof: null,
+            closedBy: null,
+            updatedAt: 1001,
+          },
+        ],
+        1001,
+      );
+      const liveP2 = await h.sessions.inspectLiveStatus({ sessionId: p2Session.sessionId });
+      assert.equal(liveP2.effectiveMinBlockingSeverity, "P2");
+      assert.equal(liveP2.openBlockingFindings, 1);
+      assert.equal(liveP2.auditStatus, "open_blocking_findings");
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: p2Session.sessionId, status: "completed" }),
+        "OPEN_BLOCKING_FINDINGS",
+      );
+
+      const corruptSession = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Corrupt config",
+      });
+      h.state.setConfigError(new SyntaxError("Unexpected token in config"));
+      const liveCorrupt = await h.sessions.inspectLiveStatus({
+        sessionId: corruptSession.sessionId,
+      });
+      assert.equal(liveCorrupt.effectiveMinBlockingSeverity, "P2");
+      assert.ok(liveCorrupt.protectedViolations.includes(".belay/config.json"));
+      assert.equal(liveCorrupt.auditStatus, "protected_violation");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("P2-12: deferred_review resolution prefers treeContentDigest over treeFingerprintDigest", async () => {
+    const h = createHarness();
+    try {
+      const session = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Deferred review digest",
+      });
+      const fp = h.state.getFp();
+      const contentDigest = sha256(canonicalJson(extractCanonicalTreeAnchor(fp)));
+      const debt = await h.workspace.debtAdd({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        kind: "deferred_review",
+        scopeRef: "style-minor",
+        reason: "wait for clean review round",
+      });
+      const makeRound = (roundId: string, content: string, fingerprint: string): void => {
+        h.stores.review.createRoundWithSeats(
+          {
+            roundId,
+            sessionId: session.sessionId,
+            repoPath: "/repo",
+            status: "passed",
+            isolationMode: "snapshot",
+            snapshotPath: null,
+            snapshotTreeSha: null,
+            headSha: fp.headSha,
+            treeFingerprintDigest: fingerprint,
+            treeContentDigest: content,
+            minBlockingSeverity: "P1",
+            requiredSeats: ["s1"],
+            rubricVersion: "v1",
+            softTimeoutMin: 10,
+            hardTimeoutMin: 30,
+            summary: "passed",
+            createdAt: 1003,
+            finishedAt: 1004,
+            updatedAt: 1004,
+          },
+          [],
+        );
+      };
+      makeRound("rvr_contentok1", contentDigest, "f".repeat(64));
+      const resolved = await h.workspace.debtResolve({
+        sessionId: session.sessionId,
+        debtId: debt.debtId,
+        repoPath: "/repo",
+        evidenceId: "rvr_contentok1",
+      });
+      assert.ok(resolved.debt.resolvedAt !== null);
+
+      const debt2 = await h.workspace.debtAdd({
+        sessionId: session.sessionId,
+        repoPath: "/repo",
+        kind: "deferred_review",
+        scopeRef: "style-minor-2",
+        reason: "wait for clean review round 2",
+      });
+      makeRound("rvr_contentbad2", "e".repeat(64), sha256(canonicalJson(fp)));
+      await expectServiceError(
+        () =>
+          h.workspace.debtResolve({
+            sessionId: session.sessionId,
+            debtId: debt2.debtId,
+            repoPath: "/repo",
+            evidenceId: "rvr_contentbad2",
+          }),
+        "EVIDENCE_VERIFICATION_FAILED",
+      );
     } finally {
       h.close();
     }

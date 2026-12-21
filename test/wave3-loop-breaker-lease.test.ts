@@ -34,6 +34,7 @@ import {
 import {
   createBelayStores,
   createReviewService,
+  createSessionService,
   createWorkspaceService,
 } from "../src/core/index.ts";
 import { captureProcessStartTime } from "../src/host/gates/detached-job-store.ts";
@@ -675,7 +676,7 @@ if (submitRes.result?.isError) {
 });
 
 describe("Wave 3: real non-BB E2E dogfood via compiled dist/loop/index.js", () => {
-  it("runs happy path (worktree -> edit -> commit FIRST -> clean receipt -> merge -> cleanup -> PASS)", () => {
+  it("runs happy path (worktree -> edit -> commit FIRST -> clean receipt -> merge -> cleanup -> PASS)", async () => {
     const repo = makeTempDir("belay-dogfood-ok-");
     const scriptsDir = makeTempDir("belay-dogfood-ok-s-");
     const workerScript = path.join(scriptsDir, "worker.mjs");
@@ -761,6 +762,24 @@ if (!ok) process.exit(1);
       assert.ok(receipt);
       assert.notEqual(receipt.candidateSha, baseSha);
       assert.equal(receipt.verdict, "PASS");
+
+      // Mode B merged-tree receipt anchor matches live target tree -> finish(completed) succeeds.
+      const host = createLocalHostPort({ hostDataDir: path.dirname(dbPath) });
+      const sessions = createSessionService({
+        stores,
+        hostRouter: createLocalHostRouter(host),
+        clock: createLocalClock(),
+        hash: createLocalHash(),
+      });
+      const live = await sessions.inspectLiveStatus({ sessionId: parsed.sessionId });
+      assert.equal(live.auditStatus, "verified");
+      assert.equal(live.scenarioCounts.pass, 1);
+      assert.equal(live.scenarioCounts.stale, 0);
+      const finished = await sessions.finish({
+        sessionId: parsed.sessionId,
+        status: "completed",
+      });
+      assert.equal(finished.session.status, "completed");
       opened.close();
 
       // `belay status` shows PASS=1 and `belay-loop status` shows lease=null.

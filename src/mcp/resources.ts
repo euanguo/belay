@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import type { RepoContext } from "../cli/shared.ts";
-import { formatAciOutput, formatKv, formatToonTable } from "../core/index.ts";
+import { formatAciOutput, formatKv, formatSessionStatus, formatToonTable } from "../core/index.ts";
 import type { SpillPort } from "../ports/index.ts";
 import type { SeatAuthState } from "./seat-auth.ts";
 
@@ -84,22 +84,10 @@ export async function readBelayResource(
           ["hint", "call belay_session with action=init"],
         ]);
       } else {
-        const status = runtime.services.session.status({ sessionId: latest.sessionId });
-        text = formatKv([
-          ["session", status.session.sessionId],
-          ["status", status.session.status],
-          ["audit", status.auditStatus],
-          ["branch", status.session.targetBranch],
-          ["base_sha", status.session.baseSha ?? "unborn"],
-          [
-            "scenarios",
-            `PASS=${status.scenarioCounts.pass} FAIL=${status.scenarioCounts.fail} BLOCKED=${status.scenarioCounts.blocked} (total=${status.scenarioCounts.total})`,
-          ],
-          ["blocking_findings", status.openBlockingFindings],
-          ["open_debts", status.openDebts.length],
-          ["active_rounds", status.activeRounds.length],
-          ["active_worktrees", status.activeWorktrees.length],
-        ]);
+        const status = await runtime.services.session.inspectLiveStatus({
+          sessionId: latest.sessionId,
+        });
+        text = formatSessionStatus(status);
       }
     }
     const formatted = await formatAciOutput({

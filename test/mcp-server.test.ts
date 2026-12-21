@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,10 +8,16 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createLocalHash } from "../src/adapters/local/runtime.ts";
 import { openLocalSqlite } from "../src/adapters/local/sqlite.ts";
-import { createBelayStores } from "../src/core/index.ts";
-import { resolveMainRepositoryRoot } from "../src/host/index.ts";
+import { createBelayStores, getActiveProtectedViolations } from "../src/core/index.ts";
+import { extractCanonicalTreeAnchor } from "../src/domain/index.ts";
+import {
+  captureArtifactFingerprint,
+  hashCanonicalJson,
+  resolveMainRepositoryRoot,
+} from "../src/host/index.ts";
 
 const MCP_BIN = path.resolve("dist/mcp/index.js");
+const CLI_BIN = path.resolve("dist/cli/index.js");
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(path.join(tmpdir(), prefix));
@@ -109,6 +115,8 @@ async function seedRunningSeat(repo: string, headSha: string) {
         snapshotTreeSha: null,
         headSha,
         treeFingerprintDigest: hash.sha256Hex("fp"),
+        treeContentDigest: hash.sha256Hex("content-fp"),
+        minBlockingSeverity: "P1",
         requiredSeats: [seatKey],
         rubricVersion: "v1-5class",
         softTimeoutMin: 10,
@@ -124,6 +132,7 @@ async function seedRunningSeat(repo: string, headSha: string) {
           seatKey,
           providerId: "test",
           model: "test-model",
+          vendorFamily: null,
           status: "running",
           actorId: null,
           nonceHash,
@@ -501,6 +510,279 @@ describe("Wave 2B: compiled MCP stdio server E2E", () => {
       const noneRes = await resolveSeatAuth(path.join(repo, ".git", "belay", "missing.db"), {});
       assert.deepEqual(noneRes, { kind: "none" });
     } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+  it("keeps CLI status, MCP belay_session(status), and belay://status output identical", async () => {
+    const repo = makeTempDir("belay-status-parity-");
+    try {
+      initRepo(repo);
+      await withMcpClient({ repo, role: "parent" }, async (client) => {
+        const initRes = await client.callTool({
+          name: "belay_session",
+          arguments: { action: "init", title: "Status parity" },
+        });
+        assert.equal(initRes.isError ?? false, false);
+
+        const main = await resolveMainRepositoryRoot(repo);
+        const handle = openLocalSqlite(main.dbPath);
+        try {
+          const stores = createBelayStores(handle.db);
+          stores.init();
+          const session = stores.ledger.getLatestSession();
+          assert.ok(session);
+          const fp = await captureArtifactFingerprint(repo);
+          const receipt = {
+            scenarioId: "scn-parity",
+            producer: "ci",
+            candidateSha: fp.headSha ?? "a".repeat(40),
+            treeFingerprintDigest: hashCanonicalJson(fp),
+            artifactDigest: hashCanonicalJson("artifact:parity"),
+            controlPassed: true,
+            checks: { ok: true },
+            durationMs: 1,
+          };
+          stores.ledger.putScenario({
+            scenarioId: "scn-parity",
+            sessionId: session.sessionId,
+            repoPath: session.repoPath,
+            title: "Parity scenario",
+            expectedProducer: "ci",
+            requiredChecks: ["ok"],
+            verdict: "BLOCKED",
+            lastReceiptDigest: null,
+            updatedAt: Date.now(),
+          });
+          stores.ledger.recordReceiptAndVerdict({
+            sessionId: session.sessionId,
+            scenarioId: "scn-parity",
+            receiptDigest: hashCanonicalJson(receipt),
+            receipt,
+            verdict: "PASS",
+            treeContentDigest: hashCanonicalJson(extractCanonicalTreeAnchor(fp)),
+            nowMs: Date.now(),
+          });
+        } finally {
+          handle.close();
+        }
+
+        const compareOutputs = async (expectedAudit: string): Promise<void> => {
+          const mcpStatus = await client.callTool({
+            name: "belay_session",
+            arguments: { action: "status" },
+          });
+          const mcpText = getText(mcpStatus).trim();
+          const resource = await client.readResource({ uri: "belay://status" });
+          const resourceText = ((resource.contents[0] as { text?: string }).text ?? "").trim();
+          const cliRes = spawnSync(process.execPath, [CLI_BIN, "status", "--repo", repo], {
+            cwd: repo,
+            encoding: "utf8",
+          });
+          assert.equal(cliRes.status, 0, cliRes.stderr);
+          const cliText = cliRes.stdout.trim();
+          assert.equal(cliRes.stderr.includes("ExperimentalWarning"), false, cliRes.stderr);
+          assert.equal(mcpText, cliText);
+          assert.equal(resourceText, cliText);
+          assert.match(cliText, new RegExp(`audit: ${expectedAudit}`, "u"));
+          assert.match(cliText, /stale_gates: /u);
+          assert.match(cliText, /protected_violations: /u);
+          assert.match(cliText, /blocking_findings: /u);
+          assert.match(cliText, /open_debts: /u);
+          assert.match(cliText, /breaker: /u);
+        };
+
+        await compareOutputs("verified");
+
+        writeFileSync(path.join(repo, "untracked-status-parity.txt"), "changed\n", "utf8");
+        await compareOutputs("stale_scenario");
+
+        const mcpStatus = await client.callTool({
+          name: "belay_session",
+          arguments: { action: "status" },
+        });
+        assert.match(getText(mcpStatus), /PASS=0 STALE=1 FAIL=0 BLOCKED=0 \(total=1\)/u);
+
+        const jsonRes = spawnSync(process.execPath, [CLI_BIN, "status", "--repo", repo, "--json"], {
+          cwd: repo,
+          encoding: "utf8",
+        });
+        assert.equal(jsonRes.status, 0, jsonRes.stderr);
+        const parsed = JSON.parse(jsonRes.stdout) as {
+          auditStatus: string;
+          scenarios: { stale: number };
+          stale_gates: string[];
+          protected_violations: string[];
+          blocking_findings: number;
+          open_debts: number;
+          breaker: unknown;
+        };
+        assert.equal(parsed.auditStatus, "stale_scenario");
+        assert.equal(parsed.scenarios.stale, 1);
+        assert.deepEqual(parsed.stale_gates, []);
+        assert.deepEqual(parsed.protected_violations, []);
+        assert.equal(parsed.blocking_findings, 0);
+        assert.equal(parsed.open_debts, 0);
+        assert.equal(parsed.breaker, null);
+      });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+  it("MCP audit cannot clear active protected_violation via baseRef/scope or inactive session", async () => {
+    const repo = makeTempDir("belay-mcp-audit-");
+    try {
+      initRepo(repo);
+      assert.equal(
+        spawnSync(process.execPath, [CLI_BIN, "init", "--repo", repo], {
+          cwd: repo,
+          encoding: "utf8",
+        }).status,
+        0,
+      );
+      const main = await resolveMainRepositoryRoot(repo);
+      const withStores = (fn: (stores: ReturnType<typeof createBelayStores>) => void): void => {
+        const handle = openLocalSqlite(main.dbPath);
+        try {
+          const stores = createBelayStores(handle.db);
+          stores.init();
+          fn(stores);
+        } finally {
+          handle.close();
+        }
+      };
+      let sessionId = "";
+      withStores((stores) => {
+        const session = stores.ledger.getLatestSession();
+        assert.ok(session);
+        sessionId = session.sessionId;
+        stores.ledger.appendEvent({
+          eventId: "evt_seed_violation",
+          sessionId: session.sessionId,
+          eventType: "protected_violation",
+          payload: { paths: [".belay/config.json"], source: "audit" },
+          nowMs: Date.now(),
+        });
+      });
+      const readViolations = (): string[] => {
+        let violations: string[] = [];
+        withStores((stores) => {
+          violations = getActiveProtectedViolations(stores, sessionId);
+        });
+        return violations;
+      };
+
+      await withMcpClient({ repo, role: "parent" }, async (client) => {
+        const baseRefAudit = await client.callTool({
+          name: "belay_verify",
+          arguments: { action: "audit", baseRef: "HEAD" },
+        });
+        assert.equal(baseRefAudit.isError ?? false, false);
+      });
+      assert.deepEqual(readViolations(), [".belay/config.json"]);
+
+      await withMcpClient({ repo, role: "parent" }, async (client) => {
+        const scopeAudit = await client.callTool({
+          name: "belay_verify",
+          arguments: { action: "audit", scopeGlobs: ["README.md"] },
+        });
+        assert.equal(scopeAudit.isError ?? false, false);
+      });
+      assert.deepEqual(readViolations(), [".belay/config.json"]);
+
+      withStores((stores) => {
+        stores.ledger.updateSessionStatus(sessionId, "completed", Date.now());
+      });
+      await withMcpClient({ repo, role: "parent" }, async (client) => {
+        const inactiveAudit = await client.callTool({
+          name: "belay_verify",
+          arguments: { action: "audit" },
+        });
+        assert.equal(inactiveAudit.isError ?? false, false);
+      });
+      assert.deepEqual(readViolations(), [".belay/config.json"]);
+
+      withStores((stores) => {
+        stores.ledger.updateSessionStatus(sessionId, "active", Date.now());
+      });
+      await withMcpClient({ repo, role: "parent" }, async (client) => {
+        const cleanAudit = await client.callTool({
+          name: "belay_verify",
+          arguments: { action: "audit" },
+        });
+        assert.equal(cleanAudit.isError ?? false, false);
+      });
+      assert.deepEqual(readViolations(), []);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+  it("MCP audit from a linked worktree cannot clear main-repo protected_violation", async () => {
+    const repo = makeTempDir("belay-mcp-audit-wt-main-");
+    const wtParent = makeTempDir("belay-mcp-audit-wt-parent-");
+    const wtPath = path.join(wtParent, "linked");
+    try {
+      const head = initRepo(repo);
+      execFileSync("git", ["worktree", "add", "-b", "feat/audit-wt", wtPath, head], {
+        cwd: repo,
+        stdio: "ignore",
+      });
+      assert.equal(
+        spawnSync(process.execPath, [CLI_BIN, "init", "--repo", repo], {
+          cwd: repo,
+          encoding: "utf8",
+        }).status,
+        0,
+      );
+      const main = await resolveMainRepositoryRoot(repo);
+      const withStores = (fn: (stores: ReturnType<typeof createBelayStores>) => void): void => {
+        const handle = openLocalSqlite(main.dbPath);
+        try {
+          const stores = createBelayStores(handle.db);
+          stores.init();
+          fn(stores);
+        } finally {
+          handle.close();
+        }
+      };
+      let sessionId = "";
+      withStores((stores) => {
+        const session = stores.ledger.getLatestSession();
+        assert.ok(session);
+        sessionId = session.sessionId;
+        stores.ledger.appendEvent({
+          eventId: "evt_seed_wt_violation",
+          sessionId: session.sessionId,
+          eventType: "protected_violation",
+          payload: { paths: [".belay/config.json"], source: "audit" },
+          nowMs: Date.now(),
+        });
+      });
+      const readViolations = (): string[] => {
+        let violations: string[] = [];
+        withStores((stores) => {
+          violations = getActiveProtectedViolations(stores, sessionId);
+        });
+        return violations;
+      };
+
+      await withMcpClient({ repo: wtPath, role: "parent" }, async (client) => {
+        const wtAudit = await client.callTool({
+          name: "belay_verify",
+          arguments: { action: "audit" },
+        });
+        assert.equal(wtAudit.isError ?? false, false);
+      });
+      assert.deepEqual(readViolations(), [".belay/config.json"]);
+
+      const statusRes = spawnSync(process.execPath, [CLI_BIN, "status", "--repo", repo, "--json"], {
+        cwd: repo,
+        encoding: "utf8",
+      });
+      assert.equal(statusRes.status, 0, statusRes.stderr);
+      const parsedStatus = JSON.parse(statusRes.stdout) as { auditStatus: string };
+      assert.equal(parsedStatus.auditStatus, "protected_violation");
+    } finally {
+      rmSync(wtParent, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
   });

@@ -314,6 +314,8 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
           snapshotTreeSha: null,
           headSha: "1".repeat(40),
           treeFingerprintDigest: sha256("fp1"),
+          treeContentDigest: sha256("content-fp1"),
+          minBlockingSeverity: "P1",
           requiredSeats: ["s1"],
           rubricVersion: "v1",
           softTimeoutMin: 10,
