@@ -15,6 +15,7 @@ import {
   LensTagSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
+  ReviewRoundModeSchema,
 } from "../../domain/index.ts";
 import { readHeadSha } from "../../host/index.ts";
 import { CliError, openStoresLazy, resolveRepoContext } from "../shared.ts";
@@ -56,6 +57,13 @@ export function registerReviewCommands(program: Command): void {
       "Start a blind review round (uses trusted verifierTemplates via --template or --seat)",
     )
     .option("--isolation <mode>", "snapshot | inplace", "snapshot")
+    .option("--mode <mode>", "review | disprove", "review")
+    .option(
+      "--target <findingKey>",
+      "Repeatable target finding key (disprove mode)",
+      collectOption,
+      [],
+    )
     .option("--template <name>", "Verifier template name from trusted .belay/config.json")
     .option("--seat-key <key>", "Seat key when starting via --template", "seat-1")
     .option("--seat <key:template[:lens]>", "Repeatable seat spec", collectOption, [])
@@ -67,6 +75,8 @@ export function registerReviewCommands(program: Command): void {
     .action(
       async (opts: {
         isolation?: string;
+        mode?: string;
+        target?: string[];
         template?: string;
         seatKey?: string;
         seat?: string[];
@@ -77,6 +87,8 @@ export function registerReviewCommands(program: Command): void {
         json?: boolean;
       }) => {
         const isolationMode = ReviewIsolationModeSchema.parse(opts.isolation ?? "snapshot");
+        const mode = ReviewRoundModeSchema.parse(opts.mode ?? "review");
+        const targetFindingKeys = opts.target ?? [];
         const seatOptions = opts.seat ?? [];
         if (seatOptions.length > 0 && opts.template !== undefined) {
           throw new CliError("INVALID_INPUT", "Use either --seat or --template, not both.");
@@ -176,6 +188,8 @@ export function registerReviewCommands(program: Command): void {
               repoPath: ctx.repoPath,
               seats,
               isolationMode,
+              mode,
+              ...(targetFindingKeys.length > 0 ? { targetFindingKeys } : {}),
               ...(opts.intent !== undefined ? { intent: opts.intent } : {}),
             });
           } catch (err) {
@@ -193,7 +207,9 @@ export function registerReviewCommands(program: Command): void {
             console.log(JSON.stringify(res, null, 2));
             return;
           }
-          console.log(`review: ${res.round.roundId} status=${res.round.status}`);
+          console.log(
+            `review: ${res.round.roundId} mode=${res.round.mode ?? "review"} status=${res.round.status}`,
+          );
         } finally {
           opened.close();
         }
@@ -230,7 +246,7 @@ export function registerReviewCommands(program: Command): void {
           return;
         }
         console.log(
-          `review: ${res.round.roundId} status=${res.round.status} isolation=${res.round.isolationMode} seats=${res.seats.length}`,
+          `review: ${res.round.roundId} mode=${res.round.mode ?? "review"} status=${res.round.status} isolation=${res.round.isolationMode} seats=${res.seats.length}`,
         );
       } finally {
         opened.close();
@@ -277,7 +293,7 @@ export function registerReviewCommands(program: Command): void {
   review
     .command("findings")
     .description("List review findings for the active session")
-    .option("--status <status>", "open | fixed | disputed | closed")
+    .option("--status <status>", "open | fixed | disputed | disproved_candidate | closed")
     .option("--severity <severity>", "P0 | P1 | P2 | P3")
     .option("--key <findingKey>", "Filter by exact finding key")
     .option("--lens <tag>", "Filter by raisedByLenses tag")

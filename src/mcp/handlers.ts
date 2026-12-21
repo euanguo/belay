@@ -180,6 +180,10 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       seats,
       ...(args.rubric !== undefined ? { rubric: args.rubric } : {}),
       ...(args.isolationMode !== undefined ? { isolationMode: args.isolationMode } : {}),
+      ...(args.mode !== undefined ? { mode: args.mode } : {}),
+      ...(args.targetFindingKeys !== undefined
+        ? { targetFindingKeys: args.targetFindingKeys }
+        : {}),
       ...(args.softTimeoutMin !== undefined ? { softTimeoutMin: args.softTimeoutMin } : {}),
       ...(args.hardTimeoutMin !== undefined ? { hardTimeoutMin: args.hardTimeoutMin } : {}),
       ...(args.intent !== undefined ? { intent: args.intent } : {}),
@@ -190,6 +194,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       "review-start",
       formatKv([
         ["round_id", res.round.roundId],
+        ["mode", res.round.mode ?? "review"],
         ["status", res.round.status],
         ["rubric", res.round.rubricVersion],
         ["isolation", res.round.isolationMode],
@@ -207,6 +212,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
     });
     const head = formatKv([
       ["round_id", res.round.roundId],
+      ["mode", res.round.mode ?? "review"],
       ["status", res.round.status],
       ["isolation", res.round.isolationMode],
       ["summary", res.round.summary],
@@ -253,11 +259,12 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       "review-findings",
       formatToonTable(
         "findings",
-        ["key", "severity", "status", "corrob", "lenses", "class", "file", "title"],
+        ["key", "severity", "status", "resolution", "corrob", "lenses", "class", "file", "title"],
         rows.map((f) => [
           f.findingKey,
           f.severity,
           f.status,
+          f.resolutionKind ?? "-",
           f.corroboratedCount ?? 1,
           (f.raisedByLenses ?? [DEFAULT_LENS_TAG]).join("|"),
           f.defectClass,

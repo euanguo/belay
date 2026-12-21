@@ -635,6 +635,8 @@ writeFileSync(path.join(process.argv[2], "app.txt"), "merged-fix\\n");
           maxDeferredDebtPerBranch: 3,
           minBlockingSeverity: "P1",
           gates: { fast: [] },
+          maxDisproveRoundsPerFinding: 1,
+          allowAutoCloseDisprovedP1: false,
         },
         session,
         wt,

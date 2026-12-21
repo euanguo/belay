@@ -9,6 +9,7 @@ import {
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
+  ReviewRoundModeSchema,
   SessionIdSchema,
   WorktreeIdSchema,
 } from "../domain/index.ts";
@@ -27,6 +28,8 @@ export const ReviewStartSchema = z.strictObject({
   seats: z.array(ReviewSeatSpecSchema).min(1).optional(),
   rubric: z.string().trim().min(1).max(120).optional(),
   isolationMode: ReviewIsolationModeSchema.optional(),
+  mode: ReviewRoundModeSchema.optional(),
+  targetFindingKeys: z.array(FindingKeySchema).min(1).max(10).optional(),
   softTimeoutMin: z.number().positive().max(240).optional(),
   hardTimeoutMin: z.number().positive().max(480).optional(),
   intent: z.string().trim().min(1).max(500).optional(),
