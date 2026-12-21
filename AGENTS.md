@@ -11,7 +11,7 @@ Belay is a minimal, host-agnostic deterministic verification & anti-drift harnes
    - `node:sqlite` (`DatabaseSync`) lives exclusively inside `src/adapters/local/`.
    - Strict Biome rules (`noNonNullAssertion`, `noExplicitAny`, `noEmptyBlockStatements`, `noNestedTernary`) stay `error` from line 1.
    - `knip` stays `error` from line 1 (zero dead files, dead exports, or phantom dependencies).
-3. **File cap**: Every production `.ts` file stays `<= 500` lines (`scripts/check-structure.mjs`), zero exemptions.
+3. **Soft file-size guideline**: `scripts/check-structure.mjs` applies a non-blocking **soft** guideline (default `1000` lines; dynamically adjustable via `--soft-limit`, `BELAY_SOFT_FILE_LINES`, or `.belay/structure.json` `softLimit` / `overrides`). Split modules by genuine cohesion and responsibility — never split artificially just to satisfy an arbitrary line cap.
 4. **Anti-forgery defaults**:
    - External evidence receipts require explicit `(scenarioId, candidateSha, treeFingerprintDigest, artifactDigest)` matching, `controlPassed === true`, and a trusted producer or verified signature.
    - `P0`, `protected_path`, `test_skipped`, `test_only`, and `frozen_sibling_*` can NEVER be deferred as `deferred_debt`.

@@ -8,7 +8,7 @@ Belay is a minimal, host-agnostic deterministic verification and anti-drift harn
 
 - **5 minimal primitives**: flat denominator-locked Acceptance Contract (`PASS | FAIL | BLOCKED`), driver-agnostic SQLite Durable Ledger (`<commonGitDir>/belay/belay.db`, lazy `node:sqlite`), Worktree & symlink-safe read-only Review Snapshot Isolation, Independent Evidence (`@ast-grep/napi` Anti-Goodhart, detached gates, out-of-repo Ed25519 receipts, `agentskills.io` L1–L3 scanner, `nonce_hash`-gated blind review), and Authority & cross-session Branch Debt.
 - **3 compiled entrypoints** (`node >= 22.16`): `dist/cli/index.js` (`belay`), `dist/mcp/index.js` (`belay-mcp`), `dist/loop/index.js` (`belay-loop`).
-- **Enforced static walls**: `.dependency-cruiser.cjs`, `knip.json`, strict `biome.json`, strict `tsconfig.json`, and `<= 500`-line file cap (`scripts/check-structure.mjs`).
+- **Enforced static walls**: `.dependency-cruiser.cjs`, `knip.json`, strict `biome.json`, strict `tsconfig.json`, and a soft `1000`-line file-size guideline (`scripts/check-structure.mjs`, dynamically configurable).
 
 ## Quick Start
 

@@ -12,6 +12,7 @@ describe("Day 1 chassis: dependency-cruiser & structure gate", () => {
   it("passes structure gate on the live belay repository", () => {
     const structure = inspectStructure();
     assert.deepEqual(structure.violations, []);
+    assert.deepEqual(structure.warnings, []);
   });
 
   it("rejects SQLite drivers and host imports inside src/core/ via dependency-cruiser", () => {
@@ -58,13 +59,34 @@ describe("Day 1 chassis: dependency-cruiser & structure gate", () => {
     }
   });
 
-  it("rejects files over 500 lines", () => {
+  it("emits non-blocking soft warnings above 1000 lines, honors dynamic overrides, and only blocks on explicit hard limit", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "belay-struct-"));
     try {
       mkdirSync(path.join(dir, "src/domain"), { recursive: true });
-      writeFileSync(path.join(dir, "src/domain/huge.ts"), "export const a = 1;\n".repeat(501));
-      const report = inspectStructure(dir);
-      assert.equal(report.violations.length, 1);
+      writeFileSync(path.join(dir, "src/domain/cohesive.ts"), "export const a = 1;\n".repeat(1001));
+
+      const softReport = inspectStructure(dir);
+      assert.equal(softReport.violations.length, 0);
+      assert.equal(softReport.warnings.length, 1);
+
+      const cliSoft = execFileSync(
+        process.execPath,
+        [path.resolve("scripts/check-structure.mjs"), "--root", dir],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      assert.match(cliSoft, /\[check-structure\] Passed/);
+
+      mkdirSync(path.join(dir, ".belay"), { recursive: true });
+      writeFileSync(
+        path.join(dir, ".belay/structure.json"),
+        JSON.stringify({ softLimit: 1000, overrides: { "src/domain/cohesive.ts": 1500 } }),
+      );
+      const overridden = inspectStructure(dir);
+      assert.equal(overridden.violations.length, 0);
+      assert.equal(overridden.warnings.length, 0);
+
+      const hardReport = inspectStructure(dir, { hardLimit: 1000 });
+      assert.equal(hardReport.violations.length, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

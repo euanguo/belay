@@ -23,7 +23,7 @@ src/mcp/       compiled dist/mcp/index.js MCP stdio server (Wave 2B)
 src/loop/      compiled dist/loop/index.js minimal Mode B loop runner (Wave 3)
 ```
 
-`src/core/` never imports `src/host/` or reads the target repo disk directly, preserving full multi-host Server↔Host RPC separation when embedded inside remote orchestrators. Every `.ts` file under `src/` stays `<= 500` lines (`scripts/check-structure.mjs`).
+`src/core/` never imports `src/host/` or reads the target repo disk directly, preserving full multi-host Server↔Host RPC separation when embedded inside remote orchestrators. `scripts/check-structure.mjs` tracks production file size with a non-blocking soft guideline (default `1000` lines, dynamically configurable via CLI, env, or `.belay/structure.json`).
 
 ## Execution Roadmap (0→1)
 
