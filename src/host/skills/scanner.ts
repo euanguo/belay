@@ -354,7 +354,9 @@ function fallbackFrontmatter(
       ? "Dangling symlink or missing skill directory target"
       : "Skill directory escapes allowed root";
   } else if (primary?.ruleId === "missing_frontmatter") {
-    description = "Missing SKILL.md entry file";
+    description = primary.evidence.startsWith("Missing SKILL.md")
+      ? "Missing SKILL.md entry file"
+      : "Invalid or missing SKILL.md frontmatter";
   }
   return { name: safeName, description };
 }
