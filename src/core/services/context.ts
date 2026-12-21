@@ -1,5 +1,6 @@
 import {
   type ArtifactFingerprint,
+  type CanonicalTreeAnchorSource,
   canonicalJson,
   extractCanonicalTreeAnchor,
   type SessionRecord,
@@ -115,7 +116,7 @@ export function digestFingerprint(hash: HashPort, fingerprint: ArtifactFingerpri
 
 export function digestCanonicalTreeContent(
   hash: HashPort,
-  fingerprint: Pick<ArtifactFingerprint, "treeSha" | "statusDigest" | "untrackedDigest">,
+  fingerprint: CanonicalTreeAnchorSource,
 ): string {
   return hash.sha256Hex(canonicalJson(extractCanonicalTreeAnchor(fingerprint))).toLowerCase();
 }

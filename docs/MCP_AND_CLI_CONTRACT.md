@@ -22,9 +22,26 @@ Default `protectedGlobs` always includes `.belay/**` (blocked by `hook pre-edit`
   verifierTemplates?: Record<string, {  // Wave 3 headless CLI templates
     argv: string[],                     // placeholders: {{promptFile}}, {{sandboxPath}}, {{tokenFile}}
     timeoutSec: number
-  }>
+  }>,
+  maxDisproveRoundsPerFinding?: number, // 0..5, default 1
+  allowAutoCloseDisprovedP1?: boolean,  // default false
+  // Wave L1 (long-horizon) verification policy — all backward-compatible defaults:
+  commitGateTier: "none" | "fast" | "milestone",      // default "fast"
+  finishGateTier: "none" | "fast" | "milestone",      // default "milestone"
+  requireAcceptanceScenarios: boolean,                    // default false
+  autoArchiveReviewSeats: "all" | "clean_only" | "never", // default "all"
+  notifyParentOnAsyncSettle: boolean                      // default true
 }
 ```
+
+### Wave L1: Multi-Wave Sessions & Two-Tier Verification
+
+- **Ledger baseline v7** (`BELAY_LOCAL_SCHEMA_VERSION = 7`): `belay_sessions.wave_base_sha` (init → `base_sha`, advanced by every guarded main-branch `workspace.commit` and successful `workspace.worktreeMerge`), `belay_gate_ledgers.notified_at` + `idx_belay_gate_ledgers_fresh_tree`, and `belay_review_rounds.diff_scope` (`wave` default; `session` / `explicit` land in Wave L2) + `notified_at`.
+- **Content-addressed anchor (Option 2A)**: real fingerprints carry `worktreeTreeSha` + `submoduleDigest`; `treeContentDigest` excludes HEAD/branch/ignored/local-config state, so a gate passed on tested dirty bytes stays fresh across the guarded commit, equal-tree amend, and rebase.
+- **`commitGateTier`** (default `fast`) applies to guarded main-branch commits only (`activeWt === null`) and only when that tier has configured `gates` commands. Missing/stale evidence fails closed with `STALE_GATE`. Slice worktree commits are not gated. A partial-path commit that leaves the tree dirty records `gateLedgerId: null`.
+- **`finishGateTier`** (default `milestone`) requires a fresh passed gate on the live tree before `session.finish(status="completed")`; `belay status`, `belay hook stop`, and MCP `belay_session(status)` surface `missing_gates` / `${sessionId}:missing_gate:<tier>`.
+- **`requireAcceptanceScenarios`** (default `false`): when `false`, a clean session with zero scenarios can finish `verified`; when `true`, 0 scenarios stays `unverified_commit` and finish/hook-stop fail closed. Any registered non-PASS or stale scenario always blocks.
+- **Decisions before closure**: `listFindings` sorts `open > disputed > disproved_candidate > closed` and `P0 > P1 > P2 > P3` in SQL before `LIMIT`, and `listUnresolvedFindings` has no closed-finding starvation window.
 
 ## 2. MCP Tools (`dist/mcp/index.js`, `@modelcontextprotocol/sdk`, Wave 2B)
 
@@ -32,7 +49,7 @@ Common optional fields on read tools: `format?: "concise" | "detailed"`, `sessio
 
 | Tool | Role | `action` & Exact Required/Key Fields | Error Codes |
 | --- | --- | --- | --- |
-| `belay_session` | Parent / Worker | `init` (`title`, `targetBranch?`), `status` (), `list` (`limit?`), `finish` (`status: "completed" \| "paused" \| "abandoned"`, `summary?` — `"completed"` requires all scenarios `PASS`, 0 blocking findings, 0 open branch debts), `skills` (`op: "list" \| "audit"`, `dirPath?`) | `NO_SESSION`, `SCENARIOS_INCOMPLETE`, `OPEN_BLOCKING_FINDINGS`, `OPEN_BRANCH_DEBT` |
+| `belay_session` | Parent / Worker | `init` (`title`, `targetBranch?`), `status` (), `list` (`limit?`), `finish` (`status: "completed" \| "paused" \| "abandoned"`, `summary?` — `"completed"` requires all scenarios `PASS` (unless `requireAcceptanceScenarios: false` permits zero scenarios), a fresh passed `finishGateTier` gate, 0 blocking findings, 0 open branch debts), `skills` (`op: "list" \| "audit"`, `dirPath?`) | `NO_SESSION`, `SCENARIOS_INCOMPLETE`, `OPEN_BLOCKING_FINDINGS`, `OPEN_BRANCH_DEBT`, `STALE_GATE` |
 | `belay_verify` | Parent / Worker | `audit` (`baseRef?`, `scopeGlobs?`, `strictLangs?`), `gate_run` (`tier: "fast" \| "milestone" \| "holdout"`, `waitSec?`, `force?`), `gate_status` (`ledgerId?`), `gate_cancel` (`ledgerId`), `scenario_add` (**Parent/CLI only** — `scenarioId`, `title`, `expectedProducer`, `requiredChecks`, `seam?`, `catches?`, `misses?`, `benchmarkRequirement?`), `scenario_list` (), `accept_run` (`scenarioId`, `producerId` — **NO arbitrary command strings!**), `accept_verify` (`scenarioId`, `receiptPath` — verifies Ed25519 against `~/.config/belay/trusted-keys.json`) | `AST_ENGINE_UNAVAILABLE`, `AUDIT_INCOMPLETE`, `PRODUCER_NOT_REGISTERED`, `TREE_DRIFTED_DURING_RUN`, `MALFORMED_ACCEPT_OUTPUT`, `SCENARIO_CONTRACT_LOCKED`, `UNTRUSTED_RECEIPT_SOURCE` |
 | `belay_review` | Parent | `start` (`seats?`, `rubric?`, `isolationMode?: "snapshot" \| "inplace"`, `mode?: "review" \| "disprove"`, `targetFindingKeys?: string[]` (1..10, `disprove` only), `softTimeoutMin?`, `hardTimeoutMin?`), `status` (`roundId?`), `cancel` (`roundId`, `reason?`), `findings` (`status?` includes `disproved_candidate`, `severity?`, `findingKey?`, `limit?`), `dispute` (`findingKey`, `reason` `>=8` chars) | `NO_SEAT_PROVIDER`, `READONLY_VIOLATION`, `DISPUTE_LIMIT_REACHED`, `DISPROVE_*` |
 | `belay_workspace` | Parent / Worker | `fingerprint` (), `checkpoint` (`label?`), `rollback` (`targetSha?`), `worktree_create` (`label`, `baseRef?`), `worktree_list` (), `worktree_merge` (`worktreeId`, `message?`, `expectedHeadSha?`), `worktree_cleanup` (`worktreeId`, `deleteBranch?`, `force?`), `commit` (`message`, `paths?`, `expectedHeadSha?`, `justifications?`, `reversibility?: "two_way" | "one_way"`), `verify_tree` (`expectedTreeSha`, `expectedTreeContentDigest?`), `debt_add` (`kind`, `scopeRef`, `reason` — server derives `severity`/`violationRule` from live findings/audit!), `debt_list` (`onlyOpen?`) | `GIT_SUBCOMMAND_FORBIDDEN`, `SESSION_LEASE_HELD`, `STALE_HEAD`, `P0_NOT_DEFERRABLE`, `RULE_NOT_DEFERRABLE`, `DEBT_CAP_REACHED`, `OPEN_BRANCH_DEBT` |

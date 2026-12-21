@@ -128,6 +128,9 @@ function createServiceHarness() {
     ...DEFAULT_BELAY_CONFIG,
     protectedBranches: ["main"],
     gates: { fast: ["npm test"], milestone: ["npm run check"] },
+    // Generic harness: two-tier gate requirements are exercised by dedicated Wave L1 tests.
+    commitGateTier: "none",
+    finishGateTier: "none",
   };
   let configDirty = false;
   let auditReport: AntiGoodhartReport = {
@@ -522,14 +525,31 @@ describe("Wave 2A P0/P1/P2/P3 adversarial regressions", () => {
     const h = createServiceHarness();
     try {
       const session = h.sessions.init({ repoPath: "/repo", targetBranch: "main", title: "P1-1" });
-      assert.equal(
-        h.sessions.status({ sessionId: session.sessionId }).auditStatus,
-        "unverified_commit",
-      );
+      // Default requireAcceptanceScenarios=false: zero scenarios is a verified clean session.
+      assert.equal(h.sessions.status({ sessionId: session.sessionId }).auditStatus, "verified");
+      const liveDefault = await h.sessions.inspectLiveStatus({ sessionId: session.sessionId });
+      assert.equal(liveDefault.requireAcceptanceScenarios, false);
+      assert.deepEqual(liveDefault.missingRequiredGateTiers, []);
+
+      // Strict repos opt in: zero scenarios is unverified and finish fails closed.
+      const strictConfig: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        gates: { fast: ["npm test"], milestone: ["npm run check"] },
+        commitGateTier: "none",
+        finishGateTier: "none",
+        requireAcceptanceScenarios: true,
+      };
+      h.setConfig(strictConfig, false);
+      const liveStrict = await h.sessions.inspectLiveStatus({ sessionId: session.sessionId });
+      assert.equal(liveStrict.requireAcceptanceScenarios, true);
+      assert.equal(liveStrict.auditStatus, "unverified_commit");
       await expectServiceError(
         () => h.sessions.finish({ sessionId: session.sessionId, status: "completed" }),
         "SCENARIOS_INCOMPLETE",
       );
+      h.setConfig({ ...strictConfig, requireAcceptanceScenarios: false }, false);
+
       h.stores.ledger.putScenario({
         scenarioId: "SCN-1",
         sessionId: session.sessionId,

@@ -148,6 +148,9 @@ function createHarness(options?: {
       milestone: ["npm run check"],
       holdout: ["npm run test:holdout"],
     },
+    // Generic harness: two-tier gate requirements are exercised by dedicated Wave L1 tests.
+    commitGateTier: "none",
+    finishGateTier: "none",
   };
   let configDirty = false;
   let configError: Error | null = null;
@@ -731,6 +734,44 @@ describe("Core services", () => {
   it("enforces full session.finish guards, cancels running rounds, and warns on active worktrees", async () => {
     const h = createHarness();
     try {
+      const policyBase: BelayConfig = {
+        ...DEFAULT_BELAY_CONFIG,
+        protectedBranches: ["main"],
+        gates: { fast: ["npm test"], milestone: ["npm run check"] },
+        commitGateTier: "none",
+        finishGateTier: "none",
+      };
+      // Strict repos opt in: 0 scenarios is unverified and finish(completed) fails closed.
+      h.state.setTrustedConfig({ ...policyBase, requireAcceptanceScenarios: true }, false);
+      const strictSession = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Strict zero scenarios",
+      });
+      const liveStrict = await h.sessions.inspectLiveStatus({ sessionId: strictSession.sessionId });
+      assert.equal(liveStrict.requireAcceptanceScenarios, true);
+      assert.equal(liveStrict.auditStatus, "unverified_commit");
+      await expectServiceError(
+        () => h.sessions.finish({ sessionId: strictSession.sessionId, status: "completed" }),
+        "SCENARIOS_INCOMPLETE",
+      );
+
+      // Default requireAcceptanceScenarios=false: a clean 0-scenario session completes verified.
+      h.state.setTrustedConfig({ ...policyBase, requireAcceptanceScenarios: false }, false);
+      const looseSession = h.sessions.init({
+        repoPath: "/repo",
+        targetBranch: "main",
+        title: "Default zero scenarios",
+      });
+      const liveLoose = await h.sessions.inspectLiveStatus({ sessionId: looseSession.sessionId });
+      assert.equal(liveLoose.requireAcceptanceScenarios, false);
+      assert.equal(liveLoose.auditStatus, "verified");
+      const looseDone = await h.sessions.finish({
+        sessionId: looseSession.sessionId,
+        status: "completed",
+      });
+      assert.equal(looseDone.session.status, "completed");
+
       const session = h.sessions.init({
         repoPath: "/repo",
         targetBranch: "main",

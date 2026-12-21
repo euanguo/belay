@@ -109,8 +109,8 @@ export function createReviewStore(db: SqlDatabaseLike) {
     runTx(db, () => {
       db.prepare(
         `INSERT INTO belay_review_rounds
-           (round_id, session_id, repo_path, status, isolation_mode, snapshot_path, snapshot_tree_sha, head_sha, tree_fingerprint_digest, tree_content_digest, min_blocking_severity, mode, target_finding_keys_json, allow_auto_close_disproved_p1, required_seats_json, intent, rubric_version, soft_timeout_min, hard_timeout_min, summary, created_at, settled_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (round_id, session_id, repo_path, status, isolation_mode, snapshot_path, snapshot_tree_sha, head_sha, tree_fingerprint_digest, tree_content_digest, min_blocking_severity, mode, diff_scope, target_finding_keys_json, allow_auto_close_disproved_p1, required_seats_json, intent, rubric_version, soft_timeout_min, hard_timeout_min, summary, notified_at, created_at, settled_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         validRound.roundId,
         validRound.sessionId,
@@ -126,6 +126,7 @@ export function createReviewStore(db: SqlDatabaseLike) {
         round.treeContentDigest === null ? null : normalizeNonceHash(round.treeContentDigest),
         MinBlockingSeveritySchema.parse(round.minBlockingSeverity),
         mode,
+        round.diffScope ?? "wave",
         targetFindingKeys.length > 0 ? JSON.stringify(targetFindingKeys) : null,
         round.allowAutoCloseDisprovedP1 === true ? 1 : 0,
         JSON.stringify(validRound.requiredSeats),
@@ -134,6 +135,7 @@ export function createReviewStore(db: SqlDatabaseLike) {
         round.softTimeoutMin,
         round.hardTimeoutMin,
         validRound.summary,
+        round.notifiedAt ?? null,
         validRound.createdAt,
         validRound.finishedAt,
         round.updatedAt,

@@ -106,6 +106,8 @@ export function registerCoreCommands(program: Command): void {
                 scenarios: live.scenarioCounts,
                 staleScenarioIds: live.staleScenarioIds,
                 stale_gates: live.staleGateTiers,
+                missing_required_gates: live.missingRequiredGateTiers,
+                requireAcceptanceScenarios: live.requireAcceptanceScenarios,
                 protected_violations: live.protectedViolations,
                 blocking_findings: live.openBlockingFindings,
                 open_debts: live.openDebts.length,

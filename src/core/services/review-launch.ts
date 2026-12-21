@@ -419,6 +419,7 @@ export async function launchReviewRound(
     treeContentDigest: roundTreeContentDigest,
     minBlockingSeverity,
     mode,
+    diffScope: "wave",
     targetFindingKeys: [...targetFindingKeys],
     allowAutoCloseDisprovedP1: policy.allowAutoCloseDisprovedP1,
     requiredSeats: resolvedSeats.map((seat) => seat.seatKey),
@@ -430,6 +431,7 @@ export async function launchReviewRound(
     createdAt: now,
     finishedAt: null,
     updatedAt: now,
+    notifiedAt: null,
   };
 
   try {

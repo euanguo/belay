@@ -783,6 +783,47 @@ describe("Wave E2b: adversarial disprove state machine & guards", () => {
       h.cleanup();
     }
   });
+
+  it("allows equal-tree amend disproof while real byte edits reject with DISPROVE_HEAD_DRIFT", async () => {
+    const h = createDisproveHarness();
+    try {
+      const seeded = await seedFinding(h, { severity: "P2" });
+      const started = await startDisprove(h, [seeded.findingKey], { seats: [DISPROVE_SEAT_A] });
+      const before = h.getFingerprint();
+      // Equal-tree amend: HEAD moves but the tree bytes are identical.
+      h.setHead("7".repeat(40), before.treeSha ?? "b".repeat(40));
+      const submitted = await submitSeat(h, started.round.roundId, DISPROVE_SEAT_A.seatKey, {
+        disproofs: [disproof(seeded.findingKey)],
+      });
+      assert.equal(submitted.reduced.roundStatus, "passed");
+      assert.equal(h.stores.review.getFinding(h.sessionId, seeded.findingKey)?.status, "closed");
+
+      const second = await seedFinding(h, {
+        severity: "P2",
+        finding: {
+          defectClass: "other_defect",
+          title: "Other finding",
+          detail: "Different defect in another file.",
+          file: "src/other.ts",
+          line: 30,
+          symbol: "other",
+        },
+      });
+      const startedSecond = await startDisprove(h, [second.findingKey], {
+        seats: [DISPROVE_SEAT_A],
+      });
+      // Real byte edit in the live workspace must still fail closed.
+      h.setHead("9".repeat(40), "8".repeat(40));
+      await assertServiceCode(
+        submitSeat(h, startedSecond.round.roundId, DISPROVE_SEAT_A.seatKey, {
+          disproofs: [disproof(second.findingKey)],
+        }),
+        "DISPROVE_HEAD_DRIFT",
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
 });
 
 describe("Wave E2b: end-to-end disprove state transitions and anti-anchoring", () => {

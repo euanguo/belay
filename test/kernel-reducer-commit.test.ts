@@ -268,7 +268,7 @@ describe("kernel finding-reducer", () => {
     assert.equal(reduced.roundStatus, "failed");
   });
 
-  it("rejects stale_head_closure for P0 and P1 on same HEAD or unchanged tree content", () => {
+  it("rejects stale_head_closure on unchanged tree content or legacy same HEAD, and allows uncommitted same-HEAD fixes", () => {
     for (const severity of ["P0", "P1"] as const) {
       const findingKey = `prior-${severity.toLowerCase()}`;
       const prior: ReviewFindingRecord = {
@@ -309,14 +309,15 @@ describe("kernel finding-reducer", () => {
         ],
       };
 
-      // Same HEAD with dirty working-tree change is rejected.
+      // Same HEAD plus a real working-tree delta closes (uncommitted fix is not deadlocked).
       const sameHead = reduceReviewRound({
         ...baseInput,
         roundHeadSha: "1".repeat(40),
         roundTreeContentDigest: "b".repeat(64),
       });
-      assert.equal(sameHead.rejectedClosures[0]?.reason, "stale_head_closure");
-      assert.equal(sameHead.findings[0]?.status, "open");
+      assert.equal(sameHead.rejectedClosures.length, 0);
+      assert.equal(sameHead.findings[0]?.status, "closed");
+      assert.equal(sameHead.roundStatus, "passed");
 
       // New HEAD (empty commit) with identical tree content is rejected.
       const sameTree = reduceReviewRound({
@@ -336,6 +337,33 @@ describe("kernel finding-reducer", () => {
       assert.equal(realDelta.rejectedClosures.length, 0);
       assert.equal(realDelta.findings[0]?.status, "closed");
       assert.equal(realDelta.roundStatus, "passed");
+
+      // Legacy rows without a created tree digest fall back to HEAD equality.
+      const legacySameHead = reduceReviewRound({
+        ...baseInput,
+        findingCreatedTreeContentDigests: { [findingKey]: null },
+        roundHeadSha: "1".repeat(40),
+        roundTreeContentDigest: "b".repeat(64),
+      });
+      assert.equal(legacySameHead.rejectedClosures[0]?.reason, "stale_head_closure");
+      assert.equal(legacySameHead.findings[0]?.status, "open");
+
+      const legacyNewHead = reduceReviewRound({
+        ...baseInput,
+        findingCreatedTreeContentDigests: { [findingKey]: null },
+        roundHeadSha: "2".repeat(40),
+        roundTreeContentDigest: "b".repeat(64),
+      });
+      assert.equal(legacyNewHead.rejectedClosures.length, 0);
+      assert.equal(legacyNewHead.findings[0]?.status, "closed");
+
+      const legacyNullRound = reduceReviewRound({
+        ...baseInput,
+        roundHeadSha: "1".repeat(40),
+        roundTreeContentDigest: null,
+      });
+      assert.equal(legacyNullRound.rejectedClosures[0]?.reason, "stale_head_closure");
+      assert.equal(legacyNullRound.findings[0]?.status, "open");
     }
   });
 });

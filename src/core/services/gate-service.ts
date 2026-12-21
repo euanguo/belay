@@ -170,6 +170,7 @@ export function createGateService(deps: GateServiceDeps) {
       startedAt: now,
       finishedAt: null,
       updatedAt: now,
+      notifiedAt: null,
     };
     deps.stores.workspace.putGateLedger(initial);
 

@@ -230,6 +230,35 @@ describe("hardened host/git/*", () => {
     }
   });
 
+  it("rejects non-allowlisted extraEnv keys and permits only isolated index/object overrides", async () => {
+    const repo = makeTempDir("belay-git-extra-env-");
+    const tempIndex = path.join(repo, ".tmp-index");
+    try {
+      initRawRepo(repo);
+      for (const key of [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY_EXTRA",
+      ]) {
+        await assert.rejects(
+          () => runGit({ cwd: repo, subcommand: "status", extraEnv: { [key]: "evil" } }),
+          (err: unknown) => err instanceof GitError && err.code === "GIT_SUBCOMMAND_FORBIDDEN",
+        );
+      }
+      const allowed = await runGit({
+        cwd: repo,
+        subcommand: "status",
+        args: ["--porcelain"],
+        extraEnv: { GIT_INDEX_FILE: tempIndex },
+      });
+      assert.equal(allowed.exitCode, 0);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it("handles unborn/empty repos cleanly in inspect and captureArtifactFingerprint", async () => {
     const repo = makeTempDir("belay-git-unborn-");
     try {

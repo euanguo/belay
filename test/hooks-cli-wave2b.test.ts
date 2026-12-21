@@ -331,6 +331,13 @@ describe("Wave 2B: Agent Hooks and gate/review/workspace CLI", () => {
       assert.match(JSON.parse(cpRes.stdout).sha, /^[a-f0-9]{40}$/u);
 
       writeFileSync(path.join(repo, "feature.txt"), "hello\n", "utf8");
+      // Two-tier contract: a guarded main-branch commit needs a fresh passed fast gate on
+      // the exact working-tree bytes being committed.
+      const preCommitGate = runCli(
+        ["gate", "run", "--tier", "fast", "--wait", "15", "--json", "--repo", repo],
+        { cwd: repo },
+      );
+      assert.equal(preCommitGate.status, 0, preCommitGate.stderr);
       const commitRes = runCli(
         [
           "workspace",
@@ -492,6 +499,12 @@ describe("Wave 2B: Agent Hooks and gate/review/workspace CLI", () => {
     const cleanRepo = makeTempDir("belay-hook-stop-empty-");
     try {
       initRepo(repo);
+      commitFile(
+        repo,
+        ".belay/config.json",
+        JSON.stringify({ requireAcceptanceScenarios: true }, null, 2),
+        "add strict config",
+      );
       commitFile(repo, "src/ok.ts", "export const ok = 1;\n", "init");
       initRepo(cleanRepo);
       commitFile(cleanRepo, "src/ok.ts", "export const ok = 1;\n", "init");
@@ -500,7 +513,15 @@ describe("Wave 2B: Agent Hooks and gate/review/workspace CLI", () => {
       const noDb = parseHookStop(cleanRepo);
       assert.equal(noDb.decision, "allow");
 
-      // Active session with 0 scenarios -> deny
+      // Default requireAcceptanceScenarios=false: 0 scenarios is allowed.
+      assert.equal(
+        runCli(["init", "--repo", cleanRepo, "--title", "default scenarios"], { cwd: cleanRepo })
+          .status,
+        0,
+      );
+      assert.equal(parseHookStop(cleanRepo).decision, "allow");
+
+      // Strict repos opt in: 0 scenarios -> deny
       assert.equal(
         runCli(["init", "--repo", repo, "--title", "stop guard"], { cwd: repo }).status,
         0,
@@ -877,6 +898,12 @@ describe("Wave 2B: Agent Hooks and gate/review/workspace CLI", () => {
     const repo = makeTempDir("belay-hook-stop-multi-");
     try {
       initRepo(repo);
+      commitFile(
+        repo,
+        ".belay/config.json",
+        JSON.stringify({ requireAcceptanceScenarios: true }, null, 2),
+        "add strict config",
+      );
       commitFile(repo, "src/ok.ts", "export const ok = 1;\n", "init");
       assert.equal(
         runCli(["init", "--repo", repo, "--title", "old session"], { cwd: repo }).status,
@@ -1001,6 +1028,12 @@ describe("Wave 2B: Agent Hooks and gate/review/workspace CLI", () => {
     const repo = makeTempDir("belay-hook-stop-e1a-");
     try {
       initRepo(repo);
+      commitFile(
+        repo,
+        ".belay/config.json",
+        JSON.stringify({ requireAcceptanceScenarios: true }, null, 2),
+        "add strict config",
+      );
       commitFile(repo, "src/ok.ts", "export const ok = 1;\n", "init");
       assert.equal(
         runCli(["init", "--repo", repo, "--title", "stop e1a"], { cwd: repo }).status,

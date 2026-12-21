@@ -137,7 +137,7 @@ describe("Wave E4: acceptance scenario contract honesty", () => {
         readonly user_version?: unknown;
       };
       assert.equal(Number(versionRow.user_version), BELAY_LOCAL_SCHEMA_VERSION);
-      assert.equal(BELAY_LOCAL_SCHEMA_VERSION, 6);
+      assert.equal(BELAY_LOCAL_SCHEMA_VERSION, 7);
       const ledger = createBelayLedger(handle.db);
       ledger.init();
       const sessionId = "ses_e4scenario1";

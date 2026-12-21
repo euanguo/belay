@@ -122,7 +122,7 @@ async function runHookStopInner(options: HookStopOptions): Promise<void> {
       if (live.breaker?.status === "TRIPPED") {
         blockers.push(`${sid}:breaker_tripped(${live.breaker.tripReason ?? "unknown"})`);
       }
-      if (live.scenarioCounts.total === 0) {
+      if (live.requireAcceptanceScenarios && live.scenarioCounts.total === 0) {
         blockers.push(`${sid}:no_scenarios`);
       }
       if (live.scenarioCounts.fail > 0 || live.scenarioCounts.blocked > 0) {
@@ -135,6 +135,9 @@ async function runHookStopInner(options: HookStopOptions): Promise<void> {
       }
       if (live.staleGateTiers.length > 0) {
         blockers.push(`${sid}:stale_gates(${live.staleGateTiers.join(",")})`);
+      }
+      for (const tier of live.missingRequiredGateTiers) {
+        blockers.push(`${sid}:missing_gate:${tier}`);
       }
       if (live.protectedViolations.length > 0) {
         blockers.push(`${sid}:protected_violation(${live.protectedViolations.join(",")})`);
