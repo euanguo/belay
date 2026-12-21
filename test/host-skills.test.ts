@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { parseSkillFrontmatter } from "../src/host/skills/frontmatter.ts";
@@ -397,6 +397,72 @@ describe("agentskills.io scanner & supply-chain audit", () => {
       );
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("skips hidden dot-dirs and allows user-installed global skill symlinks inside HOME while keeping repo symlinks blocked", () => {
+    const repo = makeTempDir("belay-skill-global-repo-");
+    const homeBase = mkdtempSync(path.join(homedir(), ".belay-skill-test-"));
+    try {
+      const globalSkillsDir = path.join(homeBase, "global-skills");
+      const storeSkillDir = path.join(homeBase, "store", "real-skill-dir");
+      writeSkillFile(
+        path.join(globalSkillsDir, ".backup"),
+        "notes.txt",
+        "hidden backup dir should be ignored\n",
+      );
+      writeSkillFile(
+        path.join(globalSkillsDir, ".system"),
+        "SKILL.md",
+        "no frontmatter hidden dir\n",
+      );
+      writeSkillFile(
+        storeSkillDir,
+        "SKILL.md",
+        "---\nname: linked-helper\ndescription: Global symlinked helper\n---\nKeep checks clean.\n",
+      );
+      symlinkSync(storeSkillDir, path.join(globalSkillsDir, "linked-helper"));
+
+      const discovered = discoverAndAuditSkills({
+        repoPath: repo,
+        includeGlobal: true,
+        globalSkillsDir,
+      });
+      assert.deepEqual(
+        discovered.bundles.map((b) => b.name),
+        ["linked-helper"],
+      );
+      const bundle = discovered.bundles[0];
+      assert.ok(bundle);
+      assert.equal(
+        bundle.auditFindings.some((f) => f.severity === "error"),
+        false,
+        `Unexpected errors: ${JSON.stringify(bundle.auditFindings)}`,
+      );
+
+      // Direct auditSkillDirectory using bundle.rootDir (as UI SkillsAuditView calls it) succeeds
+      const direct = auditSkillDirectory({
+        repoPath: repo,
+        dirPath: bundle.rootDir,
+        globalSkillsDir,
+      });
+      assert.equal(
+        direct.auditFindings.some((f) => f.severity === "error"),
+        false,
+      );
+
+      // Repo-level symlink to outside repo MUST still be blocked
+      const repoSkills = path.join(repo, ".agents/skills");
+      mkdirSync(repoSkills, { recursive: true });
+      symlinkSync(storeSkillDir, path.join(repoSkills, "linked-helper"));
+      const repoOnly = discoverAndAuditSkills({ repoPath: repo, includeGlobal: false });
+      assert.equal(
+        repoOnly.bundles[0]?.auditFindings.some((f) => f.ruleId === "symlink_escape"),
+        true,
+      );
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(homeBase, { recursive: true, force: true });
     }
   });
 });
