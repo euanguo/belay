@@ -6,6 +6,7 @@ import {
 } from "../../domain/index.ts";
 import { type CommitJustification, evaluateCommitReadiness } from "../../kernel/index.ts";
 import type { StoredCommitRecord, StoredGateLedger } from "../ledger/store-workspace.ts";
+import { clearInteractiveFailureStreakForSession } from "./breaker-state.ts";
 import {
   type CoreServiceContext,
   digestCanonicalTreeContent,
@@ -265,6 +266,9 @@ export function createWorkspaceService(ctx: CoreServiceContext) {
     ctx.stores.workspace.putCommit(record);
     if (activeWt === null) {
       ctx.stores.ledger.updateSessionWaveBase(session.sessionId, committed.sha, record.createdAt);
+      // Forward motion proven on the integration branch: clear a non-TRIPPED interactive
+      // failure streak (a TRIPPED breaker stays locked behind AuthorityPort).
+      clearInteractiveFailureStreakForSession(ctx.stores, session.sessionId, record.createdAt);
     }
     if (decision.excusedFindings.length > 0) {
       ctx.stores.ledger.appendEvent({

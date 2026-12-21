@@ -96,7 +96,10 @@ export function registerLoopSubcommands(parent: Command): void {
         return;
       }
       console.log(
-        `breaker: ${result.breaker.status} session=${result.sessionId} actor=${result.actorId ?? "unknown"}`,
+        [
+          `breaker: ${result.breaker.status} session=${result.sessionId} actor=${result.actorId ?? "unknown"}`,
+          `interactive: ${result.interactiveBreaker?.status ?? "none"}`,
+        ].join("\n"),
       );
     });
 }

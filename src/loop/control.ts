@@ -13,6 +13,7 @@ import { isInsideRoot, runGit } from "../host/index.ts";
 import {
   type CircuitBreakerState,
   createInitialCircuitBreakerState,
+  normalizeCircuitBreakerState,
   resetCircuitBreaker,
 } from "../kernel/index.ts";
 
@@ -22,6 +23,7 @@ const CircuitBreakerStateSchema = z.strictObject({
   status: z.enum(["CLOSED", "HALF_OPEN", "TRIPPED"]),
   lastProgressDigest: z.string().nullable(),
   seenProgressDigests: z.array(z.string()),
+  seenFailedKeys: z.array(z.string()).optional(),
   passedScenarioIds: z.array(z.string()),
   everPassedScenarioIds: z.array(z.string()),
   lastErrorSignature: z.string().nullable(),
@@ -89,7 +91,7 @@ export function loadBreakerState(rawJson: string | null, nowMs: number): Circuit
   } catch (err) {
     throw new Error(`CORRUPT_LOOP_STATE: invalid JSON (${formatLoopError(err)})`);
   }
-  return CircuitBreakerStateSchema.parse(parsed);
+  return normalizeCircuitBreakerState(CircuitBreakerStateSchema.parse(parsed));
 }
 
 /**
@@ -199,6 +201,8 @@ export async function getLoopStatus(repoPath?: string): Promise<LoopStatusResult
 export async function resetLoopBreaker(options: ResetLoopBreakerOptions): Promise<{
   readonly sessionId: string;
   readonly breaker: CircuitBreakerState;
+  /** Reset interactive breaker state (`scope = "interactive"`), when that row exists. */
+  readonly interactiveBreaker?: CircuitBreakerState;
   readonly actorId?: string;
 }> {
   const ctx = await resolveRepoContext(options.repoPath);
@@ -238,6 +242,13 @@ export async function resetLoopBreaker(options: ResetLoopBreakerOptions): Promis
           stores.loop.getLoopState(sessionId)?.stateJson ?? null,
           clock.nowMs(),
         );
+        // The interactive breaker (long-horizon Server sessions) shares the same
+        // `breaker_reset` AuthorityPort proof and MUST have a legal reset channel.
+        const interactiveRow = stores.loop.getLoopState(sessionId, "interactive");
+        const currentInteractive =
+          interactiveRow === null
+            ? null
+            : loadBreakerState(interactiveRow.stateJson, clock.nowMs());
         let rawProof: unknown;
         try {
           const text = readRegularFileNoFollow(
@@ -281,12 +292,25 @@ export async function resetLoopBreaker(options: ResetLoopBreakerOptions): Promis
         }
         const now = clock.nowMs();
         const next = resetCircuitBreaker(current, { authorityGranted: true, nowMs: now });
+        const nextInteractive =
+          currentInteractive === null
+            ? null
+            : resetCircuitBreaker(currentInteractive, { authorityGranted: true, nowMs: now });
         const persistReset = (): void => {
           stores.loop.putLoopState({
             sessionId,
+            scope: "loop",
             stateJson: JSON.stringify(next),
             updatedAt: now,
           });
+          if (nextInteractive !== null) {
+            stores.loop.putLoopState({
+              sessionId,
+              scope: "interactive",
+              stateJson: JSON.stringify(nextInteractive),
+              updatedAt: now,
+            });
+          }
           stores.ledger.appendEvent({
             eventId: hash.randomId("evt"),
             sessionId,
@@ -296,6 +320,8 @@ export async function resetLoopBreaker(options: ResetLoopBreakerOptions): Promis
               challengeDigest: decision.challengeDigest ?? null,
               previousStatus: current.status,
               previousTripReason: current.tripReason,
+              previousInteractiveStatus: currentInteractive?.status ?? null,
+              previousInteractiveTripReason: currentInteractive?.tripReason ?? null,
             },
             nowMs: now,
           });
@@ -308,6 +334,7 @@ export async function resetLoopBreaker(options: ResetLoopBreakerOptions): Promis
         return {
           sessionId,
           breaker: next,
+          ...(nextInteractive !== null ? { interactiveBreaker: nextInteractive } : {}),
           ...(decision.actorId !== undefined ? { actorId: decision.actorId } : {}),
         };
       } finally {

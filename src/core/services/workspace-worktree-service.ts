@@ -1,5 +1,6 @@
 import { evaluateBranchPromotion, evaluateCommitReadiness } from "../../kernel/index.ts";
 import type { StoredWorktreeRecord } from "../ledger/store-workspace.ts";
+import { clearInteractiveFailureStreakForSession } from "./breaker-state.ts";
 import {
   type CoreServiceContext,
   digestCanonicalTreeContent,
@@ -211,6 +212,8 @@ export function createWorkspaceWorktreeOps(ctx: CoreServiceContext) {
     });
     if (merge.merged && merge.headSha !== null) {
       ctx.stores.ledger.updateSessionWaveBase(session.sessionId, merge.headSha, now);
+      // A merged slice proves forward motion: clear a non-TRIPPED interactive failure streak.
+      clearInteractiveFailureStreakForSession(ctx.stores, session.sessionId, now);
       ctx.stores.workspace.putCommit({
         commitId: makePrefixedId("cmt", ctx.hash),
         sessionId: session.sessionId,

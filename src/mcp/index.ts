@@ -15,11 +15,13 @@ import { createSubprocessVerifier } from "../adapters/local/subprocess-verifier.
 import { resolveRepoContext } from "../cli/shared.ts";
 import {
   createBelayStores,
+  createBreakerService,
   createDecisionService,
   createGateService,
   createReviewService,
   createSessionService,
   createWorkspaceService,
+  wrapServicesWithInteractiveBreaker,
 } from "../core/index.ts";
 import { BELAY_BRANDING } from "../domain/index.ts";
 import { listResourcesForSeat, readBelayResource } from "./resources.ts";
@@ -144,18 +146,20 @@ async function main(): Promise<void> {
       });
       subprocessVerifier = verifier;
       const serviceCtx = { stores, hostRouter, clock, hash, spillPort, verifier };
-      return {
-        stores,
-        host,
-        spillPort,
-        services: {
+      // MCP sessions share the ONE core interactive circuit breaker: guarded mutations call
+      // `assertAllows`, settlements feed failure signatures, and `submitSeat` stays exempt.
+      const breakerService = createBreakerService(serviceCtx);
+      const services = wrapServicesWithInteractiveBreaker(
+        {
           session: createSessionService(serviceCtx),
           decision: createDecisionService(serviceCtx),
           gate: createGateService(serviceCtx),
           review: createReviewService(serviceCtx),
           workspace: createWorkspaceService(serviceCtx),
         },
-      };
+        breakerService,
+      );
+      return { stores, host, spillPort, services };
     })();
     return runtimePromise;
   };

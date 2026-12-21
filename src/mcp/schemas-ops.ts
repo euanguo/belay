@@ -7,6 +7,7 @@ import {
   GitRefSchema,
   LensTagSchema,
   ReversibilitySchema,
+  ReviewDiffScopeInputSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundIdSchema,
@@ -36,6 +37,7 @@ export const ReviewStartSchema = z.strictObject({
   hardTimeoutMin: z.number().positive().max(480).optional(),
   intent: z.string().trim().min(1).max(500).optional(),
   diffBaseRef: z.string().trim().min(1).max(256).optional(),
+  diffScope: ReviewDiffScopeInputSchema.optional(),
 });
 export const ReviewStatusSchema = z.strictObject({
   action: z.literal("status"),

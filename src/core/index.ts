@@ -52,6 +52,22 @@ export {
   type StoredWorktreeRecord,
   type WorkspaceStore,
 } from "./ledger/store-workspace.ts";
+export {
+  type BreakerEvaluateInput,
+  type BreakerEvaluation,
+  type BreakerResetInput,
+  type BreakerService,
+  type BreakerServiceDeps,
+  type BreakerWrappableServices,
+  circuitErrorSignature,
+  createBreakerService,
+  gateResultErrorSignature,
+  IGNORED_BREAKER_ERROR_CODES,
+  type InteractiveBreakerServices,
+  isIgnoredBreakerError,
+  reviewResultErrorSignature,
+  wrapServicesWithInteractiveBreaker,
+} from "./services/breaker-service.ts";
 export type { BelayStores, CoreServiceContext } from "./services/context.ts";
 export {
   createDecisionService,
@@ -83,6 +99,8 @@ export {
   type BuildReviewSeatPromptInput,
   type BuiltReviewSeatPrompt,
   buildReviewSeatPrompt,
+  type OpenFindingOriginTrust,
+  type PriorOpenFinding,
 } from "./services/review-prompt-builder.ts";
 export {
   createReviewService,
@@ -99,6 +117,7 @@ export {
   type ReviewStatusInput,
   type ReviewSubmitSeatInput,
   type ReviewSubmitSeatResult,
+  UNTRUSTED_INSTRUCTIONS_WARNING_PREFIX,
 } from "./services/review-service.ts";
 export {
   formatSessionStatus,

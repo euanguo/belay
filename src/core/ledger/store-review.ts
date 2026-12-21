@@ -14,6 +14,7 @@ import {
   ReviewRoundRecordSchema,
   ReviewSeatRecordSchema,
   Sha256HexSchema,
+  StoredReviewDiffScopeSchema,
 } from "../../domain/index.ts";
 import type { SqlDatabaseLike } from "../../ports/index.ts";
 import { BelayServiceError } from "../services/errors.ts";
@@ -126,7 +127,7 @@ export function createReviewStore(db: SqlDatabaseLike) {
         round.treeContentDigest === null ? null : normalizeNonceHash(round.treeContentDigest),
         MinBlockingSeveritySchema.parse(round.minBlockingSeverity),
         mode,
-        round.diffScope ?? "wave",
+        StoredReviewDiffScopeSchema.parse(round.diffScope ?? "wave"),
         targetFindingKeys.length > 0 ? JSON.stringify(targetFindingKeys) : null,
         round.allowAutoCloseDisprovedP1 === true ? 1 : 0,
         JSON.stringify(validRound.requiredSeats),

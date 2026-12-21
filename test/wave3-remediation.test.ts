@@ -726,7 +726,8 @@ describe("Wave 3 remediation: F8/F9/F11/F15 subprocess & signal + F17/F18/F19 co
       assert.equal(existsSync(noTok.tempDir), false);
 
       // F8: synchronous spawn error (NUL byte) AND async ENOENT error both clean tempDir immediately.
-      const beforeDirs = readdirSyncSafe(os.tmpdir(), "belay-subproc-");
+      // Only the failed spawn's OWN temp dir matters: parallel test files legitimately create and
+      // remove their own `belay-subproc-*` dirs in the shared OS temp dir, so a global set diff races.
       assert.throws(() =>
         spawnDetachedTemplateProcess({
           template: { argv: ["/bin/ok\0bad"], timeoutSec: 10 },
@@ -736,8 +737,14 @@ describe("Wave 3 remediation: F8/F9/F11/F15 subprocess & signal + F17/F18/F19 co
           includeSeatTokenEnv: true,
         }),
       );
-      const afterDirs = readdirSyncSafe(os.tmpdir(), "belay-subproc-");
-      assert.deepEqual(afterDirs, beforeDirs);
+      const leakedFailedSpawnDirs = readdirSyncSafe(os.tmpdir(), "belay-subproc-").filter((dir) => {
+        try {
+          return readFileSync(path.join(os.tmpdir(), dir, "prompt.txt"), "utf8") === "boom";
+        } catch {
+          return false;
+        }
+      });
+      assert.deepEqual(leakedFailedSpawnDirs, []);
 
       const missingProc = spawnDetachedTemplateProcess({
         template: { argv: ["/definitely/missing/binary-belay-xyz"], timeoutSec: 10 },

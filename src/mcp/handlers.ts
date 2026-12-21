@@ -256,6 +256,7 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
       ...(args.hardTimeoutMin !== undefined ? { hardTimeoutMin: args.hardTimeoutMin } : {}),
       ...(args.intent !== undefined ? { intent: args.intent } : {}),
       ...(args.diffBaseRef !== undefined ? { diffBaseRef: args.diffBaseRef } : {}),
+      ...(args.diffScope !== undefined ? { diffScope: args.diffScope } : {}),
     });
     return emitAci(
       rt,
@@ -266,7 +267,9 @@ export async function handleReviewTool(ctx: HandlerContext, rawArgs: unknown): P
         ["status", res.round.status],
         ["rubric", res.round.rubricVersion],
         ["isolation", res.round.isolationMode],
+        ["diff_scope", res.round.diffScope ?? "wave"],
         ["seats", res.seats.map((s) => `${s.seatKey}:${s.status}`).join(",")],
+        ["warnings", res.warnings.length > 0 ? res.warnings.join(" | ") : "none"],
       ]),
       args.format,
     );

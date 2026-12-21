@@ -13,6 +13,7 @@ import {
   FindingSeveritySchema,
   type LensTag,
   LensTagSchema,
+  ReviewDiffScopeInputSchema,
   ReviewFindingStatusSchema,
   ReviewIsolationModeSchema,
   ReviewRoundModeSchema,
@@ -68,6 +69,7 @@ export function registerReviewCommands(program: Command): void {
     .option("--seat-key <key>", "Seat key when starting via --template", "seat-1")
     .option("--seat <key:template[:lens]>", "Repeatable seat spec", collectOption, [])
     .option("--intent <text>", "Round intent (<= 500 chars)")
+    .option("--diff-scope <scope>", "Diff window: wave | session", "wave")
     .option("--instructions-file <relPath>", "Snapshot instructions file for seats")
     .option("--skill <name>", "Repeatable audited skill name", collectOption, [])
     .option("--repo <path>", "Repository path")
@@ -81,6 +83,7 @@ export function registerReviewCommands(program: Command): void {
         seatKey?: string;
         seat?: string[];
         intent?: string;
+        diffScope?: string;
         instructionsFile?: string;
         skill?: string[];
         repo?: string;
@@ -88,6 +91,7 @@ export function registerReviewCommands(program: Command): void {
       }) => {
         const isolationMode = ReviewIsolationModeSchema.parse(opts.isolation ?? "snapshot");
         const mode = ReviewRoundModeSchema.parse(opts.mode ?? "review");
+        const diffScope = ReviewDiffScopeInputSchema.parse(opts.diffScope ?? "wave");
         const targetFindingKeys = opts.target ?? [];
         const seatOptions = opts.seat ?? [];
         if (seatOptions.length > 0 && opts.template !== undefined) {
@@ -191,6 +195,7 @@ export function registerReviewCommands(program: Command): void {
               mode,
               ...(targetFindingKeys.length > 0 ? { targetFindingKeys } : {}),
               ...(opts.intent !== undefined ? { intent: opts.intent } : {}),
+              diffScope,
             });
           } catch (err) {
             cleanupSignals?.();
@@ -208,8 +213,11 @@ export function registerReviewCommands(program: Command): void {
             return;
           }
           console.log(
-            `review: ${res.round.roundId} mode=${res.round.mode ?? "review"} status=${res.round.status}`,
+            `review: ${res.round.roundId} mode=${res.round.mode ?? "review"} status=${res.round.status} diff_scope=${res.round.diffScope ?? "wave"}`,
           );
+          for (const warning of res.warnings) {
+            console.log(`warning: ${warning}`);
+          }
         } finally {
           opened.close();
         }
