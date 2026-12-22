@@ -341,6 +341,21 @@ describe("hardened host/git/*", () => {
       assert.equal(typeof hashes[".gitignore"], "string");
       assert.equal(hashes["missing.txt"], null);
       assert.throws(() => captureScopedFileHashes(repo, ["../escape.txt"]));
+
+      // Heavy cache dirs (node_modules) do not trigger per-file hashing, and includeIgnored=false skips scanning.
+      writeFileSync(
+        path.join(repo, ".gitignore"),
+        "dist/\n.belay/artifacts/\nnode_modules/\n",
+        "utf8",
+      );
+      mkdirSync(path.join(repo, "node_modules/pkg"), { recursive: true });
+      writeFileSync(path.join(repo, "node_modules/pkg/a.js"), "v1\n", "utf8");
+      const fpNm1 = await captureArtifactFingerprint(repo);
+      writeFileSync(path.join(repo, "node_modules/pkg/a.js"), "v2-mutated\n", "utf8");
+      const fpNm2 = await captureArtifactFingerprint(repo);
+      assert.equal(fpNm1.ignoredDigest, fpNm2.ignoredDigest);
+      const fpSkip = await captureArtifactFingerprint(repo, { includeIgnored: false });
+      assert.equal(fpSkip.ignoredDigest, fp0.ignoredDigest);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
