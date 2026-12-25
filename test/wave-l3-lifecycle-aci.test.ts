@@ -226,22 +226,42 @@ interface FakeVerifier {
   readonly sent: Array<{ readonly actorId: string; readonly prompt: string }>;
   readonly stopped: string[];
   readonly archived: string[];
+  readonly releasedWorkspaces: Array<{
+    readonly sessionId: string;
+    readonly roundId: string;
+    readonly repoPath: string;
+    readonly snapshotPath: string | null;
+    readonly actorIds: readonly string[];
+  }>;
   readonly liveness: Map<string, "running" | "idle" | "error" | "missing">;
   readonly getThrows: Set<string>;
   setArchiveThrows(value: boolean): void;
+  setReleaseThrows(value: boolean): void;
+  setFailSpawnAt(callNumber: number | null): void;
 }
 
-function createFakeVerifier(options: { readonly tokensSurviveRestart?: boolean }): FakeVerifier {
+function createFakeVerifier(options: {
+  readonly tokensSurviveRestart?: boolean;
+  readonly events?: string[];
+}): FakeVerifier {
   const spawned: VerifierSpawnRequest[] = [];
   const sent: Array<{ readonly actorId: string; readonly prompt: string }> = [];
   const stopped: string[] = [];
   const archived: string[] = [];
+  const releasedWorkspaces: FakeVerifier["releasedWorkspaces"] = [];
   const liveness = new Map<string, "running" | "idle" | "error" | "missing">();
   const getThrows = new Set<string>();
   let archiveThrows = false;
+  let releaseThrows = false;
+  let failSpawnAt: number | null = null;
+  let spawnAttempts = 0;
   const instance: VerifierPort = {
     tokensSurviveRestart: options.tokensSurviveRestart === true,
     spawnSeat: async (req) => {
+      spawnAttempts += 1;
+      if (failSpawnAt !== null && spawnAttempts === failSpawnAt) {
+        throw new Error("seat spawn boom");
+      }
       spawned.push(req);
       return {
         actorId: `actor_${spawned.length}`,
@@ -257,11 +277,18 @@ function createFakeVerifier(options: { readonly tokensSurviveRestart?: boolean }
       return { actorId, status: liveness.get(actorId) ?? "running", output: null };
     },
     stop: async (actorId) => {
+      options.events?.push(`stop:${actorId}`);
       stopped.push(actorId);
     },
     archiveSeat: async (actorId) => {
       if (archiveThrows) throw new Error("archive transport down");
+      options.events?.push(`archive:${actorId}`);
       archived.push(actorId);
+    },
+    releaseReviewWorkspace: async (req) => {
+      options.events?.push(`release:${req.roundId}`);
+      if (releaseThrows) throw new Error("release workspace down");
+      releasedWorkspaces.push(req);
     },
   };
   return {
@@ -270,10 +297,17 @@ function createFakeVerifier(options: { readonly tokensSurviveRestart?: boolean }
     sent,
     stopped,
     archived,
+    releasedWorkspaces,
     liveness,
     getThrows,
     setArchiveThrows: (value: boolean) => {
       archiveThrows = value;
+    },
+    setReleaseThrows: (value: boolean) => {
+      releaseThrows = value;
+    },
+    setFailSpawnAt: (callNumber: number | null) => {
+      failSpawnAt = callNumber;
     },
   };
 }
@@ -335,10 +369,12 @@ function createHarness(options: HarnessOptions = {}) {
   const timers = new FakeTimers(clock);
   const hash = createLocalHash();
   const notifier = createFakeNotifier();
+  const events: string[] = [];
   const verifier = createFakeVerifier({
     ...(options.tokensSurviveRestart !== undefined
       ? { tokensSurviveRestart: options.tokensSurviveRestart }
       : {}),
+    events,
   });
   let fp = makeFp();
   let hostOffline = false;
@@ -433,6 +469,7 @@ function createHarness(options: HarnessOptions = {}) {
       skippedUntrackedCount: 0,
     }),
     cleanupReviewSnapshot: async ({ snapshotPath }) => {
+      events.push(`cleanup:${snapshotPath}`);
       cleanedSnapshots.push(snapshotPath);
       return { cleaned: true };
     },
@@ -510,6 +547,7 @@ function createHarness(options: HarnessOptions = {}) {
       });
     },
     onReviewTerminal: (round) => {
+      events.push(`terminal:${round.roundId}`);
       reviewTerminals.push(round.roundId);
     },
     onSeatTerminal: (seat) => {
@@ -562,6 +600,7 @@ function createHarness(options: HarnessOptions = {}) {
     lifecycleState,
     breaker,
     cleanedSnapshots,
+    events,
     gateTerminals,
     reviewTerminals,
     seatTerminals,
@@ -598,7 +637,11 @@ async function startRound(
   h: ReturnType<typeof createHarness>,
   sessionId: string,
   seats: readonly string[],
-  timeouts: { readonly softTimeoutMin?: number; readonly hardTimeoutMin?: number } = {},
+  timeouts: {
+    readonly softTimeoutMin?: number;
+    readonly hardTimeoutMin?: number;
+    readonly isolationMode?: "snapshot" | "inplace";
+  } = {},
 ) {
   return h.reviews.start({
     sessionId,
@@ -606,6 +649,7 @@ async function startRound(
     seats: seats.map((seatKey) => ({ seatKey, providerId: "pi", model: "m1" })),
     ...(timeouts.softTimeoutMin !== undefined ? { softTimeoutMin: timeouts.softTimeoutMin } : {}),
     ...(timeouts.hardTimeoutMin !== undefined ? { hardTimeoutMin: timeouts.hardTimeoutMin } : {}),
+    ...(timeouts.isolationMode !== undefined ? { isolationMode: timeouts.isolationMode } : {}),
   });
 }
 
@@ -2009,5 +2053,217 @@ describe("Wave L3: smart gate waitSec, lifecycle wakeups, watchdog, resume & ACI
       spillName: "l3-extreme-detailed",
     });
     assert.ok(utf8ByteLength(detailed) <= 4_000, `bytes=${utf8ByteLength(detailed)}`);
+  });
+
+  it("releases review workspaces once after archive and snapshot cleanup across settle, timeout, and restart", async () => {
+    // 1. Normal settle: strict order archive -> cleanup -> release -> onReviewTerminal, idempotent on replay.
+    const normal = createHarness();
+    try {
+      const session = initSession(normal, "release-normal");
+      const round = await startRound(normal, session.sessionId, ["s1", "s2"]);
+      settleRoundManually(normal, round.round.roundId, "passed", {
+        s1: "submitted",
+        s2: "submitted",
+      });
+      const first = await normal.lifecycle.onReviewRoundSettled(round.round.roundId);
+      const second = await normal.lifecycle.onReviewRoundSettled(round.round.roundId);
+      assert.equal(first.warnings.length, 0);
+      assert.equal(second.warnings.length, 0);
+      assert.equal(normal.verifier.releasedWorkspaces.length, 1);
+      assert.deepEqual(normal.verifier.releasedWorkspaces[0], {
+        sessionId: session.sessionId,
+        roundId: round.round.roundId,
+        repoPath: "/repo",
+        snapshotPath: `/snapshots/${round.round.roundId}`,
+        actorIds: ["actor_1", "actor_2"],
+      });
+      assert.deepEqual(normal.events, [
+        "archive:actor_1",
+        "archive:actor_2",
+        `cleanup:/snapshots/${round.round.roundId}`,
+        `release:${round.round.roundId}`,
+        `terminal:${round.round.roundId}`,
+      ]);
+    } finally {
+      normal.close();
+    }
+
+    // 2. Hard timeout triggers releaseReviewWorkspace exactly once in order.
+    const timedOut = createHarness();
+    try {
+      const session = initSession(timedOut, "release-timeout");
+      const round = await startRound(timedOut, session.sessionId, ["s1"], {
+        softTimeoutMin: 1,
+        hardTimeoutMin: 2,
+      });
+      timedOut.lifecycle.scheduleRoundWatchdog(round.round);
+      timedOut.timers.advance(120_000);
+      await flushAsync();
+      assert.equal(timedOut.verifier.releasedWorkspaces.length, 1);
+      assert.equal(timedOut.verifier.releasedWorkspaces[0]?.roundId, round.round.roundId);
+      assert.deepEqual(timedOut.events, [
+        "stop:actor_1",
+        "archive:actor_1",
+        `cleanup:/snapshots/${round.round.roundId}`,
+        `release:${round.round.roundId}`,
+        `terminal:${round.round.roundId}`,
+      ]);
+    } finally {
+      timedOut.close();
+    }
+
+    // 3. Restart reconcile (tokensSurviveRestart: false) releases workspace once after archive and cleanup.
+    const restartedHarness = createHarness({ tokensSurviveRestart: false });
+    try {
+      const session = initSession(restartedHarness, "release-restart");
+      const round = await startRound(restartedHarness, session.sessionId, ["s1"]);
+      const restarted = restartedHarness.restartLifecycle();
+      try {
+        await restarted.reconcileRunning();
+        await restarted.reconcileRunning();
+        assert.equal(restartedHarness.verifier.releasedWorkspaces.length, 1);
+        assert.equal(restartedHarness.verifier.releasedWorkspaces[0]?.roundId, round.round.roundId);
+        assert.deepEqual(restartedHarness.events, [
+          "stop:actor_1",
+          "archive:actor_1",
+          `cleanup:/snapshots/${round.round.roundId}`,
+          `release:${round.round.roundId}`,
+        ]);
+      } finally {
+        restarted.dispose();
+      }
+    } finally {
+      restartedHarness.close();
+    }
+  });
+
+  it("skips releaseReviewWorkspace for inplace rounds and warns without blocking settlement on release error", async () => {
+    const inplace = createHarness();
+    try {
+      const session = initSession(inplace, "release-inplace");
+      const round = await startRound(inplace, session.sessionId, ["s1"], {
+        isolationMode: "inplace",
+      });
+      assert.equal(round.round.snapshotPath, null);
+      settleRoundManually(inplace, round.round.roundId, "passed", { s1: "submitted" });
+      const res = await inplace.lifecycle.onReviewRoundSettled(round.round.roundId);
+      assert.equal(res.warnings.length, 0);
+      assert.equal(inplace.verifier.releasedWorkspaces.length, 0);
+      assert.equal(inplace.cleanedSnapshots.length, 0);
+      assert.ok(inplace.reviewTerminals.includes(round.round.roundId));
+    } finally {
+      inplace.close();
+    }
+
+    const failing = createHarness();
+    try {
+      const session = initSession(failing, "release-throws");
+      const round = await startRound(failing, session.sessionId, ["s1"]);
+      settleRoundManually(failing, round.round.roundId, "passed", { s1: "submitted" });
+      failing.verifier.setReleaseThrows(true);
+      const res = await failing.lifecycle.onReviewRoundSettled(round.round.roundId);
+      assert.equal(res.warnings.length, 1);
+      assert.equal(
+        res.warnings[0],
+        `Failed to release review workspace "/snapshots/${round.round.roundId}": release workspace down`,
+      );
+      assert.ok(failing.reviewTerminals.includes(round.round.roundId));
+      assert.equal(res.notified, true);
+      assert.equal(failing.notifier.delivered.length, 1);
+    } finally {
+      failing.close();
+    }
+  });
+
+  it("archives spawned seats and releases snapshot workspace when rollbackReviewStart handles partial spawn failure", async () => {
+    const h = createHarness();
+    try {
+      const session = initSession(h, "rollback-partial");
+      h.verifier.setFailSpawnAt(2);
+      await assert.rejects(
+        () => startRound(h, session.sessionId, ["s1", "s2"]),
+        (error: unknown) =>
+          error instanceof BelayServiceError && error.code === "SEAT_SPAWN_FAILED",
+      );
+      const [round] = h.stores.review.listRounds(session.sessionId);
+      assert.ok(round !== undefined);
+      assert.equal(round.status, "cancelled");
+      assert.deepEqual(h.verifier.stopped, ["actor_1"]);
+      assert.deepEqual(h.cleanedSnapshots, [`/snapshots/${round.roundId}`]);
+      assert.deepEqual(h.verifier.archived, ["actor_1"]);
+      assert.equal(h.verifier.releasedWorkspaces.length, 1);
+      assert.deepEqual(h.verifier.releasedWorkspaces[0]?.actorIds, ["actor_1"]);
+      assert.deepEqual(h.events, [
+        "stop:actor_1",
+        `cleanup:/snapshots/${round.roundId}`,
+        "archive:actor_1",
+        `release:${round.roundId}`,
+      ]);
+    } finally {
+      h.close();
+    }
+
+    const tolerant = createHarness();
+    try {
+      const session = initSession(tolerant, "rollback-errors-swallowed");
+      tolerant.verifier.setFailSpawnAt(2);
+      tolerant.verifier.setArchiveThrows(true);
+      tolerant.verifier.setReleaseThrows(true);
+      await assert.rejects(
+        () => startRound(tolerant, session.sessionId, ["s1", "s2"]),
+        (error: unknown) =>
+          error instanceof BelayServiceError && error.code === "SEAT_SPAWN_FAILED",
+      );
+    } finally {
+      tolerant.close();
+    }
+  });
+
+  it("stops arming watchdogs or reconciling after dispose and skips wakeup on cancelled hard timeout", async () => {
+    const h = createHarness({ tokensSurviveRestart: true });
+    try {
+      const session = initSession(h, "dispose-guards");
+      const r1 = await startRound(h, session.sessionId, ["s1"], {
+        softTimeoutMin: 1,
+        hardTimeoutMin: 30,
+      });
+      const r2 = await startRound(h, session.sessionId, ["s2"], {
+        softTimeoutMin: 1,
+        hardTimeoutMin: 30,
+      });
+      h.lifecycle.dispose();
+      assert.equal(h.lifecycle.scheduleRoundWatchdog(r1.round), false);
+      assert.equal(h.timers.pendingCount(), 0);
+      const reconciled = await h.lifecycle.reconcileRunning();
+      assert.equal(reconciled.gates, 0);
+      assert.equal(reconciled.roundsSettled, 0);
+      assert.equal(reconciled.roundsRearmed, 0);
+      assert.equal(h.timers.pendingCount(), 0);
+
+      // Cancelled round colliding with handleHardTimeout returns neutral without extra wakeup.
+      const race = createHarness();
+      try {
+        const raceSession = initSession(race, "hard-timeout-cancelled");
+        const raceRound = await startRound(race, raceSession.sessionId, ["s1"], {
+          softTimeoutMin: 1,
+          hardTimeoutMin: 2,
+        });
+        const originalFail = race.stores.review.failRoundAndClearNonces;
+        race.stores.review.failRoundAndClearNonces = (roundId, summary, nowMs) => {
+          race.stores.review.cancelRoundAndSeats(roundId, "cancelled_mid_flight", nowMs);
+          return originalFail(roundId, summary, nowMs);
+        };
+        const outcome = await race.lifecycle.handleHardTimeout(raceRound.round.roundId);
+        assert.deepEqual(outcome, { settled: false, notified: false });
+        assert.equal(race.verifier.stopped.length, 0);
+        assert.equal(race.notifier.delivered.length, 0);
+        assert.equal(race.stores.review.getRound(raceRound.round.roundId)?.status, "cancelled");
+      } finally {
+        race.close();
+      }
+      assert.equal(h.stores.review.getRound(r2.round.roundId)?.status, "running");
+    } finally {
+      h.close();
+    }
   });
 });
